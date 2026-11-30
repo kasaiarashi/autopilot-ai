@@ -1,6 +1,7 @@
 //! Agent adapters. Each agent CLI is described by data (`agents/*.toml`), so a new CLI needs no code.
 
 use crate::store::Config;
+use crate::worker::transcript::Format;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,7 +23,7 @@ pub struct Agent {
     pub display: String,
     /// Program names to look for on PATH, in order. A full path also works.
     pub commands: Vec<String>,
-    /// Arguments of a headless session. `{prompt}`, `{job_dir}` and `{workdir}` are replaced.
+    /// Arguments of a headless session. `{prompt}`, `{job_dir}`, `{temp_dir}` and `{workdir}` are replaced.
     pub args: Vec<String>,
     /// Added when the job names a model. `{model}` is replaced.
     #[serde(default)]
@@ -30,6 +31,12 @@ pub struct Agent {
     /// The folder that holds the user's skills, relative to the user's home folder.
     #[serde(default)]
     pub skill_dir: Option<String>,
+    /// The format of the output, for the live transcript.
+    #[serde(default)]
+    pub stream: Format,
+    /// More regular expressions that mark a usage limit in this agent's error output.
+    #[serde(default)]
+    pub limit_patterns: Vec<String>,
     /// How the user runs an installed skill.
     #[serde(default = "default_invoke")]
     pub invoke: String,
@@ -56,6 +63,8 @@ pub struct AgentOverride {
     pub extra_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_dir: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limit_patterns: Vec<String>,
 }
 
 pub fn builtins() -> Vec<Agent> {
@@ -85,6 +94,8 @@ pub fn all(config: &Config) -> Result<BTreeMap<String, Agent>> {
                     args: args.clone(),
                     model_args: Vec::new(),
                     skill_dir: None,
+                    stream: Format::Text,
+                    limit_patterns: Vec::new(),
                     invoke: default_invoke(),
                     tested: false,
                 },
@@ -104,6 +115,9 @@ pub fn all(config: &Config) -> Result<BTreeMap<String, Agent>> {
             agent.skill_dir = Some(skill_dir.clone());
         }
         agent.args.extend(change.extra_args.iter().cloned());
+        agent
+            .limit_patterns
+            .extend(change.limit_patterns.iter().cloned());
     }
     Ok(agents)
 }
@@ -121,6 +135,7 @@ pub fn find(config: &Config, name: &str) -> Result<Agent> {
 pub struct Placeholders<'a> {
     pub prompt: &'a str,
     pub job_dir: &'a Path,
+    pub temp_dir: &'a Path,
     pub workdir: &'a Path,
 }
 
@@ -133,12 +148,14 @@ impl Agent {
     pub fn arguments(&self, values: &Placeholders, model: Option<&str>) -> Vec<OsString> {
         let job_dir = values.job_dir.to_string_lossy();
         let workdir = values.workdir.to_string_lossy();
+        let temp_dir = values.temp_dir.to_string_lossy();
         let fill = |argument: &String| {
             // The prompt goes in last, so that text inside it is never replaced.
             OsString::from(
                 argument
                     .replace("{job_dir}", &job_dir)
                     .replace("{workdir}", &workdir)
+                    .replace("{temp_dir}", &temp_dir)
                     .replace("{prompt}", values.prompt),
             )
         };
@@ -210,6 +227,7 @@ mod tests {
             let values = Placeholders {
                 prompt: "do {job_dir}",
                 job_dir: Path::new("J"),
+                temp_dir: Path::new("T"),
                 workdir: Path::new("W"),
             };
             let arguments = agent.arguments(&values, Some("m1"));

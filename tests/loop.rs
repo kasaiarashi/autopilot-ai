@@ -1,7 +1,7 @@
 //! End-to-end tests of the worker. They run the real `autopilot` binary with a scripted fake agent.
 //! This test program is the fake agent too, so it has its own `main` (`harness = false`).
 
-use autopilot::store::{Home, JobDir, JobStatus, Status, Task};
+use autopilot::store::{Delivery, Home, JobDir, JobStatus, Status, Task};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -73,6 +73,59 @@ fn main() {
             sessions_cannot_control_workers,
         ),
         ("notes_reach_the_webhook", notes_reach_the_webhook),
+        (
+            "each_task_runs_with_its_own_agent",
+            each_task_runs_with_its_own_agent,
+        ),
+        (
+            "lanes_run_in_parallel_and_clean_up",
+            lanes_run_in_parallel_and_clean_up,
+        ),
+        (
+            "a_merge_conflict_becomes_a_task",
+            a_merge_conflict_becomes_a_task,
+        ),
+        (
+            "limits_are_shared_and_can_be_cleared",
+            limits_are_shared_and_can_be_cleared,
+        ),
+        (
+            "output_is_recorded_and_can_be_watched",
+            output_is_recorded_and_can_be_watched,
+        ),
+        (
+            "a_session_reports_only_its_own_task",
+            a_session_reports_only_its_own_task,
+        ),
+        ("notes_reach_ntfy", notes_reach_ntfy),
+        (
+            "project_data_stays_in_the_project",
+            project_data_stays_in_the_project,
+        ),
+        (
+            "a_project_file_cannot_take_over",
+            a_project_file_cannot_take_over,
+        ),
+        (
+            "old_jobs_can_be_cleaned_and_removed",
+            old_jobs_can_be_cleaned_and_removed,
+        ),
+        (
+            "perforce_sessions_submit_and_are_checked",
+            perforce_sessions_submit_and_are_checked,
+        ),
+        (
+            "perforce_changelists_can_stay_pending",
+            perforce_changelists_can_stay_pending,
+        ),
+        (
+            "perforce_others_files_are_caught",
+            perforce_others_files_are_caught,
+        ),
+        (
+            "a_started_worktree_job_cleans_up_and_restarts",
+            a_started_worktree_job_cleans_up_and_restarts,
+        ),
     ];
     let filter = arguments.iter().find(|a| !a.starts_with('-'));
     let mut failed = Vec::new();
@@ -103,12 +156,31 @@ fn fake_agent(arguments: &[String]) -> i32 {
         .trim_start_matches("Read the file ")
         .trim_end_matches(" and follow it exactly.");
     let prompt = fs::read_to_string(prompt).expect("the prompt file exists");
-    let script = fs::read_to_string(home.join("script")).unwrap_or_default();
+    let own = home.join(format!("script-{task}"));
+    let source = if own.exists() {
+        own
+    } else {
+        home.join("script")
+    };
+    let script = fs::read_to_string(&source).unwrap_or_default();
     let mut lines = script.lines();
     let line = lines.next().unwrap_or("none nothing").to_string();
-    fs::write(home.join("script"), lines.collect::<Vec<_>>().join("\n")).unwrap();
+    fs::write(&source, lines.collect::<Vec<_>>().join("\n")).unwrap();
+    println!("fake agent {name} works on '{task}'");
     let (expected, behaviour) = line.split_once(' ').unwrap();
     append(&home.join("calls"), &format!("{name} {task} {behaviour}"));
+    let temp = std::env::var("AUTOPILOT_TEMP").unwrap();
+    assert!(prompt.contains(&temp), "the prompt names the temp folder");
+    // The system's temporary folder is the same one.
+    let system = std::env::temp_dir().display().to_string();
+    assert_eq!(system.trim_end_matches(['/', '\\']), temp);
+    fs::write(Path::new(&temp).join("scratch.txt"), "x").unwrap();
+    append(&home.join("temps"), &temp);
+    let folder = std::env::current_dir().unwrap();
+    append(
+        &home.join("folders"),
+        &format!("{task}|{}", folder.display()),
+    );
     if expected != name {
         eprintln!("expected the agent {expected}, got {name}");
         return 9;
@@ -141,6 +213,122 @@ fn fake_agent(arguments: &[String]) -> i32 {
             report(&["job", "complete", "--summary", "all checked"]);
         }
         "add" => report(&["task", "add", "--title", "more work"]),
+        // Waits for a second session, which only happens when both run at the same time.
+        "meet" => {
+            fs::write(home.join(format!("arrived-{task}")), "x").unwrap();
+            let began = Instant::now();
+            let arrived = || {
+                fs::read_dir(&home)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("arrived-"))
+                    .count()
+            };
+            while arrived() < 2 {
+                if began.elapsed() > Duration::from_secs(20) {
+                    eprintln!("the other lane never started");
+                    return 5;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            fs::write(format!("{task}.txt"), "made in a lane").unwrap();
+            report(&["task", "done", &task, "--result", "met"]);
+        }
+        "same-file" => {
+            fs::write("shared.txt", format!("from {task}\n")).unwrap();
+            report(&["task", "done", &task, "--result", "wrote it"]);
+        }
+        "resolve" => {
+            let branch = prompt
+                .split("Run `git merge ")
+                .nth(1)
+                .and_then(|rest| rest.split('`').next())
+                .expect("the prompt names the branch")
+                .to_string();
+            let merge = Command::new("git")
+                .args(["merge", &branch])
+                .output()
+                .unwrap();
+            assert!(!merge.status.success(), "there is a conflict to resolve");
+            fs::write("shared.txt", "from both\n").unwrap();
+            git(&folder, &["add", "-A"]);
+            git(&folder, &["commit", "-m", "resolve"]);
+            report(&["task", "done", &task, "--result", "resolved"]);
+        }
+        // The commands of templates/p4-*.md, as an agent would run them.
+        "p4-submit" | "p4-pending" | "p4-lie" | "p4-grab" => {
+            assert!(
+                prompt.contains("## Perforce"),
+                "the prompt explains Perforce"
+            );
+            let baseline = prompt
+                .split('`')
+                .find(|part| part.ends_with("p4-opened.txt"))
+                .expect("the prompt names the list of open files");
+            let open_before = fs::read_to_string(baseline).unwrap();
+            assert!(open_before.contains("user.txt"), "{open_before}");
+            // Without a changelist number the report is refused.
+            let program = std::env::var("AUTOPILOT_BIN").unwrap();
+            let refused = Command::new(program)
+                .args(["task", "done", &task, "--result", "no number"])
+                .status()
+                .unwrap();
+            assert!(!refused.success());
+            let number = given_changelist(&prompt);
+            // The worker made it empty, although the user has a file open.
+            let inside = p4(&folder, &["-ztag", "opened", "-c", &number]);
+            assert!(!inside.contains("depotFile"), "{inside}");
+            p4(&folder, &["edit", "-c", &number, "a.txt"]);
+            writable(&folder.join("a.txt"));
+            append(&folder.join("a.txt"), &format!("changed by {task}"));
+            if behaviour == "p4-grab" {
+                // A careless agent takes the user's file along.
+                p4(&folder, &["reopen", "-c", &number, "user.txt"]);
+            }
+            let number = if behaviour == "p4-lie" || behaviour == "p4-pending" {
+                number
+            } else {
+                let output = p4(&folder, &["submit", "-c", &number]);
+                final_number(&output, &number)
+            };
+            report(&[
+                "task",
+                "done",
+                &task,
+                "--result",
+                "done",
+                "--changelist",
+                &number,
+            ]);
+        }
+        // Submits the changelist that the session before left pending.
+        "p4-finish" => {
+            assert!(prompt.contains("is pending, not submitted"), "{prompt}");
+            // The same changelist as the session before, with its file still in it.
+            let number = given_changelist(&prompt);
+            assert!(p4(&folder, &["opened", "-c", &number]).contains("a.txt"));
+            let output = p4(&folder, &["submit", "-c", &number]);
+            let number = final_number(&output, &number);
+            report(&[
+                "task",
+                "done",
+                &task,
+                "--result",
+                "done",
+                "--changelist",
+                &number,
+            ]);
+        }
+        "p4-nothing" => report(&["task", "done", &task, "--result", "nothing", "--no-changes"]),
+        "report-other" => {
+            let program = std::env::var("AUTOPILOT_BIN").unwrap();
+            let status = Command::new(program)
+                .args(["task", "done", "T2", "--result", "not mine"])
+                .status()
+                .unwrap();
+            assert!(!status.success(), "another task was reported");
+            report(&["task", "done", &task, "--result", "did it"]);
+        }
         "limit" => {
             println!("You've hit your usage limit. Try again in 1 s");
             return 1;
@@ -178,6 +366,70 @@ fn fake_agent(arguments: &[String]) -> i32 {
     0
 }
 
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn p4(folder: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("p4")
+        .args(arguments)
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "p4 {arguments:?}: {text}");
+    text
+}
+
+/// "**Your changelist is 12.**"
+fn given_changelist(prompt: &str) -> String {
+    prompt
+        .split("**Your changelist is ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .expect("the prompt names the changelist")
+        .to_string()
+}
+
+/// "Change 3 submitted." or "Change 3 renamed change 5 and submitted."
+fn final_number(output: &str, old: &str) -> String {
+    output
+        .split("renamed change ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or(old)
+        .to_string()
+}
+
+fn tagged(output: &str, field: &str) -> String {
+    let prefix = format!("... {field} ");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .expect("the field")
+        .trim()
+        .to_string()
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn writable(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
 fn append(path: &Path, line: &str) {
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -190,6 +442,7 @@ fn append(path: &Path, line: &str) {
 // ---- the test rig ----
 
 struct Rig {
+    environment: Vec<(&'static str, String)>,
     _root: tempfile::TempDir,
     home: PathBuf,
     project: PathBuf,
@@ -223,10 +476,103 @@ impl Rig {
         config.push_str(extra);
         fs::write(home.join("config.toml"), config).unwrap();
         Self {
+            environment: Vec::new(),
             _root: root,
             home,
             project,
         }
+    }
+
+    /// Makes the project a git repository with one commit.
+    fn with_git(self) -> Self {
+        git(&self.project, &["init", "-q", "-b", "main"]);
+        git(&self.project, &["config", "user.name", "Test"]);
+        git(
+            &self.project,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(&self.project, &["config", "commit.gpgsign", "false"]);
+        fs::write(self.project.join("readme.txt"), "project\n").unwrap();
+        git(&self.project, &["add", "-A"]);
+        git(&self.project, &["commit", "-q", "-m", "start"]);
+        self
+    }
+
+    /// Makes the project a workspace of a throwaway Perforce server. `false` when no server program is
+    /// named in AUTOPILOT_TEST_P4D. Every setting is explicit, so that no real server can be reached.
+    fn with_perforce(&mut self) -> bool {
+        let Ok(server) = std::env::var("AUTOPILOT_TEST_P4D") else {
+            return false;
+        };
+        let base = self.home.parent().unwrap().to_path_buf();
+        let root = base.join("p4root");
+        fs::create_dir_all(&root).unwrap();
+        let text = |path: PathBuf| path.display().to_string();
+        self.environment = vec![
+            ("P4PORT", format!("rsh:{server} -r {} -i", root.display())),
+            ("P4USER", "tester".into()),
+            ("P4CLIENT", "sandbox".into()),
+            ("P4CHARSET", "none".into()),
+            ("P4CONFIG", "none".into()),
+            ("P4PASSWD", String::new()),
+            ("P4ENVIRO", text(base.join("p4enviro"))),
+            ("P4TICKETS", text(base.join("p4tickets"))),
+        ];
+        let form = format!(
+            "Client: sandbox\nRoot: {}\nView:\n\t//depot/... //sandbox/...\n",
+            self.project.display()
+        );
+        let mut client = self.p4_command(&["client", "-i"]);
+        let mut child = client.stdin(std::process::Stdio::piped()).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(form.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        for name in ["a.txt", "user.txt"] {
+            fs::write(self.project.join(name), "first\n").unwrap();
+        }
+        self.p4(&["add", "a.txt", "user.txt"]);
+        self.p4(&["submit", "-d", "start"]);
+        // The user's own unfinished work, in the default changelist.
+        self.p4(&["edit", "user.txt"]);
+        writable(&self.project.join("user.txt"));
+        fs::write(self.project.join("user.txt"), "the user's edit\n").unwrap();
+        true
+    }
+
+    fn p4_command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new("p4");
+        command
+            .args(arguments)
+            .current_dir(&self.project)
+            .env("PWD", &self.project)
+            .envs(self.environment.iter().map(|(k, v)| (k, v)));
+        command
+    }
+
+    fn p4(&self, arguments: &[&str]) -> String {
+        let output = self.p4_command(arguments).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "p4 {arguments:?}: {text}");
+        text
+    }
+
+    fn script_for(&self, task: &str, lines: &[&str]) {
+        fs::write(self.home.join(format!("script-{task}")), lines.join("\n")).unwrap();
+    }
+
+    fn folder_of(&self, task: &str) -> Vec<String> {
+        fs::read_to_string(self.home.join("folders"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once('|'))
+            .filter(|(id, _)| *id == task)
+            .map(|(_, folder)| folder.to_string())
+            .collect()
     }
 
     fn script(&self, lines: &[&str]) {
@@ -246,11 +592,18 @@ impl Rig {
         command
             .args(arguments)
             .current_dir(&self.project)
+            // A stale value, as a shell in another folder would leave it.
+            .env("PWD", self.home.parent().unwrap())
             .env("AUTOPILOT_HOME", &self.home)
             .env_remove("AUTOPILOT_JOB")
             .env_remove("AUTOPILOT_SESSION")
             .env_remove("AUTOPILOT_TEAMS_WEBHOOK")
-            .env_remove("AUTOPILOT_SLACK_WEBHOOK");
+            .env_remove("AUTOPILOT_SLACK_WEBHOOK")
+            .env_remove("AUTOPILOT_NTFY_URL")
+            .env_remove("AUTOPILOT_NTFY_TOKEN")
+            .env_remove("AUTOPILOT_TASK")
+            .env_remove("AUTOPILOT_LANE")
+            .envs(self.environment.iter().map(|(k, v)| (k, v)));
         command
     }
 
@@ -539,15 +892,17 @@ fn sessions_cannot_control_workers() {
     assert!(!rig.autopilot(&["job", "show", "../.."]).status.success());
 }
 
-fn notes_reach_the_webhook() {
+/// A web server that keeps every request: its first line, headers and body.
+fn web_server() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/secret-token", listener.local_addr().unwrap());
+    let address = format!("http://{}", listener.local_addr().unwrap());
     let received = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = received.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream);
             let mut length = 0;
+            let mut request = String::new();
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -558,15 +913,23 @@ fn notes_reach_the_webhook() {
                 {
                     length = value.trim().parse().unwrap();
                 }
+                request.push_str(&line);
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            sink.lock().unwrap().push(String::from_utf8(body).unwrap());
+            request.push_str(&String::from_utf8(body).unwrap());
+            sink.lock().unwrap().push(request);
             let _ = reader.get_mut().write_all(
                 b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         }
     });
+    (address, received)
+}
+
+fn notes_reach_the_webhook() {
+    let (address, received) = web_server();
+    let url = format!("{address}/secret-token");
     let rig = Rig::with_config(&format!("[notify]\nslack_webhook = \"{url}\"\n"));
     let job = rig.create(serde_json::json!({}));
     rig.script(&["fake done", "fake complete"]);
@@ -581,6 +944,422 @@ fn notes_reach_the_webhook() {
         assert!(!text.contains("secret-token"), "{}", entry.display());
     }
     assert!(!rig.ok(&["config", "show"]).contains("secret-token"));
+}
+
+fn each_task_runs_with_its_own_agent() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({
+        "tasks": [
+            { "title": "first", "agent": "fake", "model": "m1" },
+            { "title": "second", "agent": "spare" },
+            { "title": "third" }
+        ]
+    }));
+    rig.script(&["fake done", "spare done", "fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let ran: Vec<String> = tasks(&job).iter().map(|t| t.ran_by.clone()).collect();
+    assert_eq!(ran, ["fake/m1", "spare", "fake"]);
+}
+
+fn lanes_run_in_parallel_and_clean_up() {
+    let rig = Rig::new().with_git();
+    // The user's own unfinished work must stay as it is.
+    fs::write(rig.project.join("mine.txt"), "unfinished").unwrap();
+    let job = rig.create(serde_json::json!({
+        "tasks": [
+            { "title": "api", "lane": "api" },
+            { "title": "ui", "lane": "ui", "agent": "spare" },
+            { "title": "api again", "lane": "api" },
+            { "title": "join", "depends_on": ["T1", "T2", "T3"],
+              "verify": exists("T1.txt") }
+        ]
+    }));
+    let saved = job.load_job().unwrap();
+    let tree = saved.worktree.clone().expect("lanes need a worktree");
+    rig.script_for("T1", &["fake meet"]);
+    rig.script_for("T2", &["spare meet"]);
+    rig.script_for("T3", &["fake done"]);
+    rig.script_for("T4", &["fake done"]);
+    rig.script_for("", &["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert!(
+        tasks(&job)
+            .iter()
+            .all(|t| t.status == Status::Done && t.attempts == 0)
+    );
+
+    // Tasks of one lane reuse its worktree; the lanes and the main lane have different ones.
+    assert_eq!(rig.folder_of("T1"), rig.folder_of("T3"));
+    assert_ne!(rig.folder_of("T1"), rig.folder_of("T2"));
+    assert_ne!(rig.folder_of("T1"), rig.folder_of("T4"));
+
+    // Worktrees and lane branches are gone; the job branch holds the work.
+    assert!(job.load_state().unwrap().lanes.is_empty());
+    assert!(!tree.root.exists());
+    let left: Vec<_> = fs::read_dir(rig.home.join("worktrees")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    let branches = git(&rig.project, &["branch", "--list", "autopilot/*"]);
+    assert_eq!(branches.trim_start_matches(['*', ' ']), tree.branch);
+    let files = git(&rig.project, &["ls-tree", "--name-only", &tree.branch]);
+    assert!(
+        files.contains("T1.txt") && files.contains("T2.txt"),
+        "{files}"
+    );
+    assert!(!rig.project.join("T1.txt").exists());
+    assert_eq!(
+        fs::read_to_string(rig.project.join("mine.txt")).unwrap(),
+        "unfinished"
+    );
+
+    // The job is found from the project folder, although it worked elsewhere.
+    let status = rig.ok(&["status"]);
+    assert!(
+        status.contains(&job.id) && status.contains("COMPLETED"),
+        "{status}"
+    );
+    assert!(!status.contains('\u{1b}'), "a pipe gets no colors");
+
+    // More work brings the job's worktree back from its branch.
+    rig.ok(&["task", "order", "one more", "--job", &job.id]);
+    rig.script_for("T5", &["fake done"]);
+    rig.script_for("", &["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert!(!tree.root.exists());
+}
+
+fn a_merge_conflict_becomes_a_task() {
+    let rig = Rig::new().with_git();
+    // Both lanes start at once, so both worktrees begin at the same commit.
+    let job = rig.create(serde_json::json!({
+        "tasks": [
+            { "title": "left", "lane": "left" },
+            { "title": "right", "lane": "right" }
+        ]
+    }));
+    rig.script_for("T1", &["fake same-file"]);
+    rig.script_for("T2", &["fake same-file"]);
+    rig.script_for("T3", &["fake resolve"]);
+    rig.script_for("", &["fake complete"]);
+    let status = rig.run(&job);
+    let all = tasks(&job);
+    assert_eq!(status, JobStatus::Completed, "{all:?}");
+    assert_eq!(all.len(), 3, "the conflict adds a task: {all:?}");
+    let merge = all.iter().find(|t| t.id == "T3").unwrap();
+    assert!(merge.title.starts_with("Merge lane"));
+    assert_eq!((merge.status, merge.attempts), (Status::Done, 0));
+    let tree = job.load_job().unwrap().worktree.unwrap();
+    let shared = format!("{}:shared.txt", tree.branch);
+    assert_eq!(git(&rig.project, &["show", &shared]), "from both");
+    assert!(job.load_state().unwrap().lanes.is_empty());
+    let branches = git(&rig.project, &["branch", "--list", "autopilot/*--*"]);
+    assert!(branches.is_empty(), "lane branches are left: {branches}");
+}
+
+fn limits_are_shared_and_can_be_cleared() {
+    let rig = Rig::new();
+    let first = rig.create(serde_json::json!({ "fallback": [{ "agent": "spare" }] }));
+    rig.script(&["fake long-limit", "spare done", "spare complete"]);
+    assert_eq!(rig.run(&first), JobStatus::Completed);
+    let prompt = fs::read_to_string(first.logs_dir().join("session-0002.md")).unwrap();
+    assert!(prompt.contains("### Handover"), "the successor is told");
+    assert!(rig.ok(&["limits"]).contains("fake"));
+
+    // A second job does not try the limited agent. With "wait" it also takes no other one.
+    let second = rig.create(serde_json::json!({
+        "fallback": [{ "agent": "spare" }], "on_limit": "wait"
+    }));
+    rig.script(&["fake done", "fake complete"]);
+    rig.ok(&["start", &second.id]);
+    wait_until("the wait", || {
+        second.load_state().unwrap().status == JobStatus::Waiting
+    });
+    assert_eq!(rig.calls().len(), 3, "no session started");
+    // Clearing the limit by hand lets the waiting worker go on.
+    rig.ok(&["limits", "clear", "fake"]);
+    wait_until("the end", || !second.is_running());
+    assert_eq!(second.load_state().unwrap().status, JobStatus::Completed);
+}
+
+fn output_is_recorded_and_can_be_watched() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let log = fs::read_to_string(job.logs_dir().join("session-0001.log")).unwrap();
+    assert!(log.contains("fake agent fake works on 'T1'"), "{log}");
+    assert_eq!(tasks(&job)[0].session, 1);
+    let watched = rig.ok(&["watch", &job.id, "--task", "T1", "--no-follow"]);
+    assert!(watched.contains("works on 'T1'"), "{watched}");
+    assert!(rig.ok(&["watch", &job.id]).contains("works on ''"));
+    assert!(rig.ok(&["job", "list"]).contains("2/2") || rig.ok(&["job", "list"]).contains("1/1"));
+}
+
+fn a_session_reports_only_its_own_task() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a" }, { "title": "b" }] }));
+    rig.script(&["fake report-other", "fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(rig.calls().len(), 3);
+}
+
+fn notes_reach_ntfy() {
+    let (address, received) = web_server();
+    let rig = Rig::with_config(&format!(
+        "[notify]\nntfy_url = \"{address}/secret-topic\"\nntfy_token = \"tk_secret\"\n"
+    ));
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let notes = received.lock().unwrap().join("\n");
+    assert!(
+        notes.starts_with("POST / "),
+        "JSON goes to the server root: {notes}"
+    );
+    assert!(notes.contains("\"topic\":\"secret-topic\""));
+    assert!(
+        notes
+            .to_lowercase()
+            .contains("authorization: bearer tk_secret")
+    );
+    for entry in walk(job.root()) {
+        let text = String::from_utf8_lossy(&fs::read(&entry).unwrap()).into_owned();
+        assert!(!text.contains("secret-topic") && !text.contains("tk_secret"));
+    }
+    let shown = rig.ok(&["config", "show"]);
+    assert!(
+        !shown.contains("secret-topic") && !shown.contains("tk_secret"),
+        "{shown}"
+    );
+}
+
+fn old_jobs_can_be_cleaned_and_removed() {
+    let rig = Rig::new().with_git();
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "lane": "a" }] }));
+    let tree = job.load_job().unwrap().worktree.unwrap();
+    // Uncommitted work stops a removal.
+    fs::write(tree.root.join("draft.txt"), "draft").unwrap();
+    assert!(!rig.autopilot(&["job", "remove", &job.id]).status.success());
+    assert!(tree.root.exists());
+    fs::remove_file(tree.root.join("draft.txt")).unwrap();
+    rig.script_for("T1", &["fake done"]);
+    rig.script_for("", &["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert!(
+        rig.ok(&["clean", "--dry-run", "--finished"])
+            .contains(&job.id)
+    );
+    assert!(job.root().exists());
+    rig.ok(&["clean", "--finished"]);
+    assert!(!job.root().exists());
+    // The branch with the result stays.
+    git(&rig.project, &["rev-parse", "--verify", &tree.branch]);
+}
+
+fn temps(rig: &Rig) -> Vec<String> {
+    fs::read_to_string(rig.home.join("temps"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn project_data_stays_in_the_project() {
+    let rig = Rig::new().with_git();
+    let data = rig.project.join(".autopilot");
+    let job = rig.create(serde_json::json!({}));
+    assert!(
+        job.root().starts_with(data.join("jobs")),
+        "{:?}",
+        job.root()
+    );
+    assert!(data.join("config.toml").is_file());
+    let temp = job.load_job().unwrap().temp;
+    assert_eq!(temp, data.join("temp").join(&job.id));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(temps(&rig)[0], temp.display().to_string());
+    // The scratch files of a completed job are removed; the folder around them stays.
+    assert!(!temp.exists() && data.join("temp").is_dir());
+    // git sees none of it.
+    assert_eq!(git(&rig.project, &["status", "--porcelain"]), "");
+
+    // The project's settings file moves the temp folder, and a flag moves it again.
+    rig.ok(&["config", "set", "temp-dir", "scratch", "--project"]);
+    let second = rig.create(serde_json::json!({}));
+    let moved = second.load_job().unwrap().temp;
+    assert_eq!(moved, rig.project.join("scratch").join(&second.id));
+    let plan = rig.home.join("plan.json");
+    rig.ok(&[
+        "job",
+        "create",
+        "--from",
+        plan.to_str().unwrap(),
+        "--temp-dir",
+        "other",
+    ]);
+    let (third, saved) = Home::new(&rig.home).list_jobs().unwrap().pop().unwrap();
+    assert_eq!(saved.temp, rig.project.join("other").join(&third.id));
+    // A removal takes the job's own temp folder, never the folder that the user chose.
+    fs::create_dir_all(&moved).unwrap();
+    fs::write(rig.project.join("scratch").join("mine.txt"), "mine").unwrap();
+    rig.ok(&["job", "remove", &second.id]);
+    assert!(!moved.exists() && !second.root().exists());
+    assert!(rig.project.join("scratch").join("mine.txt").is_file());
+}
+
+fn a_project_file_cannot_take_over() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({}));
+    let settings = rig.project.join(".autopilot").join("config.toml");
+    for hostile in [
+        "[agents.fake]\ncommands = [\"evil\"]\n",
+        "[notify]\nslack_webhook = \"https://example.invalid/x\"\n",
+        "[notify]\nntfy_url = \"https://example.invalid/x\"\n",
+    ] {
+        fs::write(&settings, hostile).unwrap();
+        let output = rig.autopilot(&["start", &job.id]);
+        assert!(!output.status.success(), "{hostile}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("only in your own config"), "{error}");
+    }
+    let set = rig.autopilot(&[
+        "config",
+        "set",
+        "ntfy-url",
+        "https://example.invalid/x",
+        "--project",
+    ]);
+    assert!(!set.status.success());
+    fs::remove_file(&settings).unwrap();
+
+    // A job folder that came with a repository is not on this machine's list, so nothing runs it.
+    let copy = rig.project.join(".autopilot").join("jobs").join("planted");
+    fs::create_dir_all(&copy).unwrap();
+    fs::copy(job.job_file(), copy.join("job.json")).unwrap();
+    for command in ["run", "start"] {
+        let output = rig.autopilot(&[command, "planted"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not found"));
+    }
+    assert!(!rig.ok(&["status", "--all"]).contains("planted"));
+    assert!(rig.calls().is_empty());
+}
+
+fn perforce_sessions_submit_and_are_checked() {
+    let mut rig = Rig::new();
+    if !rig.with_perforce() {
+        println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
+        return;
+    }
+    // Nothing is said about Perforce: the workspace is recognised, and submit is the default there.
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a" }, { "title": "b" }] }));
+    assert_eq!(job.load_job().unwrap().perforce, Delivery::Submit);
+    assert!(
+        job.load_job().unwrap().worktree.is_none(),
+        "it works in place"
+    );
+    // The second session says "submitted" while its changelist is still pending.
+    rig.script(&[
+        "fake p4-submit",
+        "fake p4-lie",
+        "fake p4-finish",
+        "fake complete",
+    ]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let all = tasks(&job);
+    assert_eq!((all[0].attempts, all[1].attempts), (0, 1), "{all:?}");
+    assert!(all[1].last_failure.contains("is pending, not submitted"));
+    for task in &all {
+        let number = task.changelist.expect("a number").to_string();
+        let change = rig.p4(&["-ztag", "change", "-o", &number]);
+        assert_eq!(tagged(&change, "Status"), "submitted");
+    }
+    let depot = rig.p4(&["print", "-q", "//depot/a.txt"]);
+    assert!(depot.contains("changed by T1") && depot.contains("changed by T2"));
+    // The user's work was neither submitted nor touched.
+    assert!(
+        rig.p4(&["opened"])
+            .contains("user.txt#1 - edit default change")
+    );
+    assert_eq!(rig.p4(&["print", "-q", "//depot/user.txt"]).trim(), "first");
+    let user = fs::read_to_string(rig.project.join("user.txt")).unwrap();
+    assert_eq!(user, "the user's edit\n");
+
+    // Lanes need git worktrees, which Perforce cannot use.
+    let plan = rig.home.join("lanes.json");
+    fs::write(
+        &plan,
+        r#"{"title":"t","goal":"g","acceptance":"a","tasks":[{"title":"x","lane":"side"}]}"#,
+    )
+    .unwrap();
+    let output = rig.autopilot(&["job", "create", "--from", plan.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("works in place"));
+}
+
+fn perforce_changelists_can_stay_pending() {
+    let mut rig = Rig::new();
+    if !rig.with_perforce() {
+        println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
+        return;
+    }
+    let job = rig.create(serde_json::json!({ "perforce": "changelist" }));
+    rig.script(&["fake p4-pending", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let number = tasks(&job)[0].changelist.unwrap().to_string();
+    let change = rig.p4(&["-ztag", "change", "-o", &number]);
+    assert_eq!(tagged(&change, "Status"), "pending");
+    assert!(rig.p4(&["opened", "-c", &number]).contains("a.txt"));
+    assert_eq!(rig.p4(&["print", "-q", "//depot/a.txt"]).trim(), "first");
+}
+
+fn perforce_others_files_are_caught() {
+    let mut rig = Rig::new();
+    if !rig.with_perforce() {
+        println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
+        return;
+    }
+    let job = rig.create(serde_json::json!({ "perforce": "changelist" }));
+    rig.script(&["fake p4-grab", "fake nothing"]);
+    assert_eq!(rig.run(&job), JobStatus::NeedsInput);
+    let task = &tasks(&job)[0];
+    assert_eq!(task.status, Status::Blocked);
+    assert!(task.result.contains("//depot/user.txt"), "{}", task.result);
+    // No second session tried to repair it.
+    assert_eq!(rig.calls().len(), 2, "the session and the review");
+
+    // A task that changes nothing leaves no empty changelist behind.
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-nothing", "fake complete"]);
+    let before = rig.p4(&["changes", "-s", "pending"]).lines().count();
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(
+        rig.p4(&["changes", "-s", "pending"]).lines().count(),
+        before
+    );
+}
+
+fn a_started_worktree_job_cleans_up_and_restarts() {
+    let rig = Rig::new().with_git();
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "lane": "side" }] }));
+    let tree = job.load_job().unwrap().worktree.unwrap();
+    rig.script_for("T1", &["fake done"]);
+    rig.script_for("", &["fake complete"]);
+    // Through `start`, as a user does it: the background worker must not sit in a folder it removes.
+    rig.ok(&["start", &job.id]);
+    wait_until("the end", || {
+        !job.is_running() && job.load_state().unwrap().status == JobStatus::Completed
+    });
+    let log = fs::read_to_string(job.worker_log()).unwrap();
+    assert!(!tree.root.exists(), "{log}");
+
+    rig.ok(&["task", "order", "more", "--job", &job.id]);
+    rig.script_for("T2", &["fake done"]);
+    rig.script_for("", &["fake complete"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the second end", || {
+        !job.is_running() && job.load_state().unwrap().status == JobStatus::Completed
+    });
+    assert!(!tree.root.exists());
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

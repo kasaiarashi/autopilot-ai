@@ -1,50 +1,37 @@
-//! The worker loop: one fresh agent session after another until the job is complete, needs the user, or
-//! reaches a limit.
+//! The worker: it schedules fresh agent sessions until the job is complete, needs the user, or reaches a
+//! limit. Tasks of one lane run one after another; different lanes run at the same time.
 
 pub mod detach;
+mod lanes;
 pub mod limit;
 pub mod process;
 mod prompt;
+mod session;
+pub mod transcript;
 
-use crate::agents::{self, Agent, Placeholders};
-use crate::notify::{Level, Note, Notifier};
+use crate::agents;
+use crate::cleanup;
+use crate::notify::Level;
 use crate::store::{
-    self, Config, Home, Job, JobDir, JobState, JobStatus, Kind, NewTask, Role, Status, Task,
+    self, AgentLimit, Config, Home, Job, JobDir, JobState, JobStatus, Kind, NewTask, OnLimit,
+    Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting, ready,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use limit::Limit;
-use process::End;
+use session::{Chosen, Outcome, Phase, Place, Shared, Spec, remove_if_present, stamp};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAILURE_TAIL_CHARS: usize = 3000;
 /// How long an account without credit is left alone when another agent can take over.
-const NO_CREDIT_HOURS: i64 = 24 * 365;
+const NO_CREDIT_HOURS: i64 = 24;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Plan,
-    Work,
-    Review,
-}
-
-impl Phase {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Plan => "plan",
-            Self::Work => "work",
-            Self::Review => "review",
-        }
-    }
-}
-
-/// Why the loop ended.
+/// Why the job ended.
 struct Finish {
     status: JobStatus,
     message: String,
@@ -59,16 +46,18 @@ impl Finish {
     }
 }
 
-struct Chosen {
-    agent: Agent,
-    program: PathBuf,
-    model: Option<String>,
+/// Whether an agent can run a task now.
+enum Choice {
+    Ready(Box<Chosen>),
+    /// Every candidate is at its limit; the earliest becomes usable then.
+    Limited(DateTime<Local>),
 }
 
 /// Runs the job in the foreground until it ends. `autopilot start` runs this in a background process.
 pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     let job = dir.load_job()?;
-    let config = Config::load(home)?;
+    let project = Project::new(job.project());
+    let config = Config::for_project(home, &project)?;
     let Some(_job_lock) = store::try_lock(&dir.worker_lock())? else {
         bail!("a worker already runs job {}", job.id);
     };
@@ -78,45 +67,73 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
             job.workdir.display()
         );
     };
+    check_patterns(&job, &config)?;
+    // The same for a worker that the user runs from inside a worktree. A missing project folder is
+    // reported later, by the check of the working directory.
+    let _ = std::env::set_current_dir(job.project());
     fs::create_dir_all(dir.logs_dir())?;
-    fs::create_dir_all(dir.root().join("tmp"))?;
+    project.ensure(home)?;
+    fs::create_dir_all(&job.temp)
+        .with_context(|| format!("cannot create the temp folder {}", job.temp.display()))?;
     remove_if_present(&dir.stop_file())?;
     remove_if_present(&dir.pause_file())?;
     store::write_atomic(&dir.pid_file(), &format!("{}\n", std::process::id()))?;
 
+    let mut state = dir.load_state()?;
+    state.running.clear();
+    let shared = Arc::new(Shared::new(home.clone(), dir.clone(), job, config));
+    let (sender, receiver) = mpsc::channel();
     let mut worker = Worker {
-        notifier: Notifier::from_config(&config),
-        state: dir.load_state()?,
-        home: home.clone(),
-        dir: dir.clone(),
-        job,
-        config,
+        previous_run_seconds: state.run_seconds,
+        shared,
+        state,
         started: Instant::now(),
-        previous_run_seconds: 0,
         sessions: 0,
         review_rounds: 0,
         no_progress: 0,
-        backoff: 0,
-        limited: HashMap::new(),
+        backoff: HashMap::new(),
+        retry_at: HashMap::new(),
+        sender,
+        receiver,
+        waiting_note: false,
+        last_heartbeat: Instant::now(),
     };
-    worker.previous_run_seconds = worker.state.run_seconds;
+    match cleanup::sweep(home, false) {
+        Ok(lines) => {
+            for line in lines {
+                worker.shared.log(&format!("cleanup: {line}"));
+            }
+        }
+        // Old files that cannot be removed must not keep new work from running.
+        Err(error) => worker.shared.log(&format!("cleanup failed: {error:#}")),
+    }
 
     let finish = match worker.main_loop() {
         Ok(finish) => finish,
         Err(error) => Finish::new(JobStatus::Failed, format!("worker error: {error:#}")),
     };
+    // After an error, sessions can still run. They end before the worker does.
+    worker.drain();
     let status = finish.status;
     worker.end(finish)?;
     remove_if_present(&dir.pid_file())?;
     Ok(status)
 }
 
+fn check_patterns(job: &Job, config: &Config) -> Result<()> {
+    for name in agents_of(job, &[], config) {
+        if let Ok(agent) = agents::find(config, &name) {
+            for pattern in &agent.limit_patterns {
+                regex::Regex::new(pattern)
+                    .with_context(|| format!("a limit pattern of {name} is not valid"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Worker {
-    home: Home,
-    dir: JobDir,
-    job: Job,
-    config: Config,
-    notifier: Notifier,
+    shared: Arc<Shared>,
     state: JobState,
     started: Instant,
     previous_run_seconds: u64,
@@ -124,449 +141,358 @@ struct Worker {
     sessions: u32,
     review_rounds: u32,
     no_progress: u32,
-    backoff: u64,
-    /// Agents at their usage limit, with the time at which they can be used again.
-    limited: HashMap<String, DateTime<Local>>,
+    /// The growing delay of a lane whose sessions fail fast.
+    backoff: HashMap<String, u64>,
+    retry_at: HashMap<String, Instant>,
+    sender: Sender<Outcome>,
+    receiver: Receiver<Outcome>,
+    waiting_note: bool,
+    last_heartbeat: Instant,
 }
 
 impl Worker {
     fn main_loop(&mut self) -> Result<Finish> {
-        if !self.job.workdir.is_dir() {
+        let shared = self.shared.clone();
+        lanes::ensure_base(&shared, self.state.sessions)?;
+        if !shared.job.workdir.is_dir() {
             bail!(
                 "the working directory {} does not exist",
-                self.job.workdir.display()
+                shared.job.workdir.display()
             );
         }
-        let open = self.dir.queue().tasks()?;
-        let waiting = open
+        let waiting = shared
+            .dir
+            .queue()
+            .tasks()?
             .iter()
-            .filter(|t| matches!(t.status, Status::Open | Status::Active))
+            .filter(|t| is_waiting(t))
             .count();
         self.set_status(JobStatus::Running, "starting")?;
-        self.notify(
+        shared.notify(
             Level::Info,
             "started",
             vec![
-                format!("{waiting} tasks waiting in {}", self.job.workdir.display()),
-                self.job.goal.clone(),
+                format!(
+                    "{waiting} tasks waiting in {}",
+                    shared.job.project().display()
+                ),
+                shared.job.goal.clone(),
             ],
         );
 
+        let mut pause_logged = false;
         loop {
-            if let Some(finish) = self.requested_end() {
+            let paused = shared.dir.pause_file().exists();
+            if paused && !pause_logged && !self.state.running.is_empty() {
+                pause_logged = true;
+                shared.log("pause requested: the worker stops after the running sessions");
+            }
+            if self.state.running.is_empty()
+                && let Some(finish) = self.requested_end()
+            {
                 return Ok(finish);
             }
-            let limits = self.job.limits.clone();
-            if self.sessions >= limits.max_sessions {
-                return Ok(Finish::new(
-                    JobStatus::Failed,
-                    format!("reached the limit of {} sessions", limits.max_sessions),
-                ));
-            }
-            if self.started.elapsed().as_secs_f64() >= limits.max_hours * 3600.0 {
-                return Ok(Finish::new(
-                    JobStatus::Failed,
-                    format!("reached the limit of {} hours", limits.max_hours),
-                ));
-            }
-
-            let queue = self.dir.queue();
-            let tasks = queue.tasks()?;
-            let has_waiting = tasks
-                .iter()
-                .any(|t| matches!(t.status, Status::Open | Status::Active));
-            let task = if has_waiting {
-                queue.take_next()?
-            } else {
-                None
-            };
-
-            if let Some(task) = task.as_ref().filter(|t| t.kind == Kind::Command) {
-                self.run_command_task(task)?;
-                continue;
-            }
-            if task.is_none() && self.review_rounds >= limits.max_review_rounds {
-                return self.unfinished(&format!(
-                    "the goal was not confirmed after {} review rounds",
-                    self.review_rounds
-                ));
-            }
-
-            let phase = match &task {
-                None => Phase::Review,
-                Some(task) if task.kind == Kind::Plan => Phase::Plan,
-                Some(_) => Phase::Work,
-            };
-            let chosen = match self.choose_agent(phase)? {
-                Ok(chosen) => chosen,
-                Err(until) => {
-                    self.wait_until(until, "every agent is at its usage limit")?;
-                    continue;
+            if !shared.stop_requested() && !paused {
+                match self.limit_reached() {
+                    None => {
+                        if let Some(finish) = self.schedule()? {
+                            return Ok(finish);
+                        }
+                    }
+                    Some(reason) if self.state.running.is_empty() => {
+                        return Ok(Finish::new(JobStatus::Failed, reason));
+                    }
+                    Some(_) => {}
                 }
-            };
-            if let Some(finish) = self.session(phase, task, chosen)? {
-                return Ok(finish);
+            }
+            match self.receiver.recv_timeout(shared.poll()) {
+                Ok(outcome) => {
+                    if let Some(finish) = self.apply(outcome)? {
+                        return Ok(finish);
+                    }
+                }
+                Err(_) => self.heartbeat(),
             }
         }
     }
 
-    /// One agent session and what follows from it. Returns the reason when the job ends.
-    fn session(
-        &mut self,
-        phase: Phase,
-        task: Option<Task>,
-        chosen: Chosen,
-    ) -> Result<Option<Finish>> {
-        if let Some(hook) = self.job.hooks.before_session.clone() {
-            let (end, output) = self.run_shell("before_session", &hook, task.as_ref())?;
-            if end == End::Interrupted {
-                return Ok(self.requested_end());
-            }
-            if !end.succeeded() {
-                return Ok(Some(Finish::new(
-                    JobStatus::Failed,
-                    format!(
-                        "the before_session hook failed ({}): {output}",
-                        end.describe()
-                    ),
-                )));
-            }
+    fn limit_reached(&self) -> Option<String> {
+        let limits = &self.shared.job.limits;
+        if self.sessions >= limits.max_sessions {
+            Some(format!(
+                "reached the limit of {} sessions",
+                limits.max_sessions
+            ))
+        } else if self.started.elapsed().as_secs_f64() >= limits.max_hours * 3600.0 {
+            Some(format!("reached the limit of {} hours", limits.max_hours))
+        } else {
+            None
+        }
+    }
+
+    /// Merges finished lanes and starts every session that can start now. Returns the reason when the job
+    /// ends.
+    fn schedule(&mut self) -> Result<Option<Finish>> {
+        let shared = self.shared.clone();
+        let busy: Vec<String> = self.state.running.iter().map(|r| r.lane.clone()).collect();
+        // The review runs alone.
+        if self.state.running.iter().any(|r| r.task.is_empty()) {
+            return Ok(None);
+        }
+        // Merging changes the main lane's folder, so no session may work there.
+        if !busy.iter().any(String::is_empty)
+            && lanes::integrate(&shared, &mut self.state, &busy)? > 0
+        {
+            self.save_state()?;
         }
 
+        let queue = shared.dir.queue();
+        let tasks = queue.tasks()?;
+        let candidates: Vec<Task> = ready(&tasks, |lane| self.state.lanes.contains_key(lane))
+            .into_iter()
+            .filter(|t| !busy.contains(&t.lane))
+            .cloned()
+            .collect();
+        let mut earliest: Option<DateTime<Local>> = None;
+        let mut started = 0;
+        let mut delayed = false;
+        for task in candidates {
+            let parallel = shared.job.limits.max_parallel.max(1) as usize;
+            if self.state.running.len() >= parallel || self.limit_reached().is_some() {
+                break;
+            }
+            if self
+                .retry_at
+                .get(&task.lane)
+                .is_some_and(|at| *at > Instant::now())
+            {
+                delayed = true;
+                continue;
+            }
+            let phase = if task.kind == Kind::Plan {
+                Phase::Plan
+            } else {
+                Phase::Work
+            };
+            let agent = if task.kind == Kind::Command {
+                None
+            } else {
+                match self.choose_agent(phase, Some(&task))? {
+                    Choice::Ready(chosen) => Some(*chosen),
+                    Choice::Limited(until) => {
+                        earliest = Some(earliest.map_or(until, |e| e.min(until)));
+                        continue;
+                    }
+                }
+            };
+            self.start(phase, Some(queue.claim(&task.id)?), agent)?;
+            started += 1;
+        }
+        if started > 0 || !self.state.running.is_empty() {
+            self.waiting_note = false;
+            return Ok(None);
+        }
+
+        // Nothing runs and nothing started.
+        if let Some(until) = earliest {
+            return self.wait_for_limit(until).map(|()| None);
+        }
+        if delayed {
+            return Ok(None);
+        }
+        let tasks = queue.tasks()?;
+        if tasks.iter().any(is_waiting) {
+            return Ok(Some(self.unfinished(
+                "the remaining tasks wait for work that is blocked or not merged",
+            )?));
+        }
+        if self.review_rounds >= shared.job.limits.max_review_rounds {
+            return Ok(Some(self.unfinished(&format!(
+                "the goal was not confirmed after {} review rounds",
+                self.review_rounds
+            ))?));
+        }
+        match self.choose_agent(Phase::Review, None)? {
+            Choice::Ready(chosen) => self.start(Phase::Review, None, Some(*chosen))?,
+            Choice::Limited(until) => self.wait_for_limit(until)?,
+        }
+        Ok(None)
+    }
+
+    fn start(&mut self, phase: Phase, task: Option<Task>, agent: Option<Chosen>) -> Result<()> {
+        let shared = self.shared.clone();
         self.sessions += 1;
         self.state.sessions += 1;
         let number = self.state.sessions;
+        let lane = task.as_ref().map(|t| t.lane.clone()).unwrap_or_default();
+        let (folder, mut note) = lanes::folder(&shared, &mut self.state, &lane, number)?;
+        if phase == Phase::Review {
+            note = lanes::unmerged(&self.state).join("\n");
+        }
+        if let Some(task) = &task {
+            shared.dir.queue().update(&task.id, |t| {
+                t.session = number;
+                if let Some(chosen) = &agent {
+                    t.ran_by = chosen.label();
+                }
+                Ok(())
+            })?;
+        }
         let label = match &task {
             Some(task) => format!("{} {}", task.id, task.title),
             None => "final review".to_string(),
         };
-        let tasks = self.dir.queue().tasks()?;
-        let prompt_file = self.dir.logs_dir().join(format!("session-{number:04}.md"));
-        fs::write(
-            &prompt_file,
-            prompt::build(&prompt::Session {
-                job: &self.job,
-                dir: &self.dir,
-                task: task.as_ref(),
-                tasks: &tasks,
-                session_minutes: self.job.limits.session_minutes,
-                // The worker puts its own folder first on the session's PATH.
-                program: "autopilot",
-            }),
-        )?;
-        remove_if_present(&self.dir.completion_file())?;
-        store::write_atomic(&self.dir.status_file(), &format!("Now: starting {label}\n"))?;
-
-        let model = chosen.model.as_deref();
-        let who = match model {
-            Some(model) => format!("{} ({model})", chosen.agent.name),
-            None => chosen.agent.name.clone(),
-        };
-        self.log(&format!(
-            "session {number}: {} with {who}: {label}",
-            phase.name()
-        ));
-        self.set_status(JobStatus::Running, &label)?;
-
-        let launch = format!(
-            "Read the file {} and follow it exactly.",
-            prompt_file.display()
-        );
-        let arguments = chosen.agent.arguments(
-            &Placeholders {
-                prompt: &launch,
-                job_dir: self.dir.root(),
-                workdir: &self.job.workdir,
+        self.state.running.push(RunningSession {
+            number,
+            task: task.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+            lane: lane.clone(),
+            agent: agent
+                .as_ref()
+                .map(|c| c.agent.name.clone())
+                .unwrap_or_else(|| "command".to_string()),
+            model: agent.as_ref().and_then(|c| c.model.clone()),
+            label,
+            started: Local::now().timestamp(),
+        });
+        let current = self.current();
+        self.set_status(JobStatus::Running, &current)?;
+        let spec = Spec {
+            place: Place {
+                number,
+                lane,
+                folder,
             },
-            model,
-        );
-        let output = self.dir.logs_dir().join(format!("session-{number:04}.out"));
-        let errors = self.dir.logs_dir().join(format!("session-{number:04}.err"));
-        let running = process::spawn(
-            process::program_command(&chosen.program, &arguments),
-            &self.job.workdir,
-            &self.environment(task.as_ref())?,
-            &output,
-            &errors,
-        )?;
-
-        let began = Instant::now();
-        let time_limit = Duration::from_secs(self.job.limits.session_minutes.saturating_mul(60));
-        let poll = self.poll();
-        let heartbeat = self.config.notify.heartbeat_minutes.saturating_mul(60);
-        let mut last_note = Instant::now();
-        let mut pause_logged = false;
-        let end = running.wait(time_limit, poll, || {
-            if !pause_logged && self.dir.pause_file().exists() {
-                pause_logged = true;
-                self.log("pause requested: the worker stops after this session");
-            }
-            if heartbeat > 0 && last_note.elapsed().as_secs() >= heartbeat {
-                last_note = Instant::now();
-                self.heartbeat(&label);
-            }
-            self.dir.stop_file().exists()
-        })?;
-        let seconds = began.elapsed().as_secs();
-        self.log(&format!(
-            "session {number} ended after {}: {}",
-            duration_text(seconds),
-            end.describe()
-        ));
-
-        // What the session itself reported. Taken before verification, which can open the task again.
-        let claimed = match &task {
-            Some(task) => self.dir.queue().get(&task.id)?.status != Status::Active,
-            None => false,
+            phase,
+            task,
+            agent,
+            note,
         };
-        let report = self.apply_reports(&tasks, end == End::Interrupted)?;
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            // A thread that panics must still report, or the scheduler would wait for it forever.
+            let number = spec.place.number;
+            let lane = spec.place.lane.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                session::run(&shared, spec)
+            }))
+            .unwrap_or_else(|_| Outcome {
+                number,
+                lane,
+                fatal: Some("a session thread crashed (see the worker log)".into()),
+                ..Default::default()
+            });
+            let _ = sender.send(outcome);
+        });
+        Ok(())
+    }
+
+    fn current(&self) -> String {
+        self.state
+            .running
+            .iter()
+            .map(|r| r.label.clone())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// What follows from a finished session. Returns the reason when the job ends.
+    fn apply(&mut self, outcome: Outcome) -> Result<Option<Finish>> {
+        let shared = self.shared.clone();
+        self.state.running.retain(|r| r.number != outcome.number);
+        let current = self.current();
+        self.state.current = current;
         self.save_state()?;
-        if end == End::Interrupted {
-            return Ok(self.requested_end());
+        if let Some(reason) = &outcome.fatal {
+            return Ok(Some(Finish::new(JobStatus::Failed, reason.clone())));
         }
-
-        let completion = match phase {
-            Phase::Review => read_optional(&self.dir.completion_file())?,
-            _ => None,
-        };
-        let reported = match &task {
-            Some(_) => claimed,
-            None => completion.is_some() || report.added > 0,
-        };
-
-        // A limit or a startup failure is looked for only when the session failed and reported nothing:
-        // a good session may write about rate limits as part of its work.
-        let failed_fast = seconds < self.config.worker.fast_failure_seconds;
-        if !reported && end != End::TimedOut && (!end.succeeded() || failed_fast) {
-            let text = format!("{}\n{}", limit::tail(&output), limit::tail(&errors));
-            if let Some(found) = limit::detect(&text, Local::now()) {
-                // A refused session did not try the task, so it counts against no limit.
-                self.sessions -= 1;
-                return self.agent_limited(&chosen.agent.name, found);
-            }
-        }
-
-        if phase == Phase::Review {
-            self.review_rounds += 1;
-            self.state.review_rounds += 1;
-        }
-
-        let mut blocked = report.blocked;
-        if let Some(task) = task.as_ref().filter(|_| !reported) {
-            let reason = format!(
-                "The session ended without a report ({}). Last output:\n{}",
-                end.describe(),
-                last_chars(
-                    &format!("{}\n{}", limit::tail(&output), limit::tail(&errors)),
-                    FAILURE_TAIL_CHARS
-                )
-            );
-            if self.count_failure(&task.id, &reason)? {
-                blocked += 1;
-            }
-        }
-
-        if let Some(summary) = completion {
-            if let Some(finish) = self.try_complete(&summary)? {
+        if let Some(found) = outcome.limit.clone() {
+            if let Some(finish) = self.agent_limited(&outcome, found)? {
                 return Ok(Some(finish));
             }
-        } else if phase == Phase::Review && end.succeeded() && report.added == 0 {
-            let stuck = self.blocked_tasks()?;
-            if !stuck.is_empty() {
+            if !outcome.reported {
+                // A refused session did not try its task: it counts against no limit.
+                self.sessions = self.sessions.saturating_sub(1);
+                return Ok(None);
+            }
+        }
+        if outcome.interrupted {
+            return Ok(None);
+        }
+        if outcome.review {
+            self.review_rounds += 1;
+            self.state.review_rounds += 1;
+            if let Some(summary) = &outcome.completion {
+                if let Some(finish) = self.try_complete(summary, outcome.number)? {
+                    return Ok(Some(finish));
+                }
+            } else if outcome.succeeded && outcome.added == 0 && !self.blocked_tasks()?.is_empty() {
                 return Ok(Some(self.unfinished("blocked tasks keep the goal open")?));
             }
         }
 
         // Progress is a task that is done (and verified) or that now waits for the user.
-        if report.done > 0 || blocked > 0 {
+        if outcome.done > 0 || outcome.blocked > 0 {
             self.no_progress = 0;
         } else {
             self.no_progress += 1;
         }
         self.state.no_progress = self.no_progress;
         self.save_state()?;
-        if self.no_progress >= self.job.limits.max_no_progress {
+        if self.no_progress >= shared.job.limits.max_no_progress {
+            self.drain();
             return Ok(Some(self.unfinished(&format!(
                 "{} sessions in a row finished no task",
                 self.no_progress
             ))?));
         }
 
-        if !reported && !end.succeeded() && failed_fast {
-            let timing = &self.config.worker;
-            self.backoff = if self.backoff == 0 {
+        if !outcome.reported && !outcome.succeeded && outcome.failed_fast {
+            let timing = &shared.config.worker;
+            let previous = self.backoff.get(&outcome.lane).copied().unwrap_or(0);
+            let delay = if previous == 0 {
                 timing.backoff_start_seconds
             } else {
-                (self.backoff * 2).min(timing.backoff_max_seconds)
+                (previous * 2).min(timing.backoff_max_seconds)
             };
-            self.log(&format!(
-                "the session failed fast: waiting {} (see {})",
-                duration_text(self.backoff),
-                errors.display()
+            shared.log(&format!(
+                "session {} failed fast: waiting {} (see logs/session-{:04}.log and .err)",
+                outcome.number,
+                crate::ui::duration(delay),
+                outcome.number
             ));
-            self.sleep(Duration::from_secs(self.backoff));
+            self.backoff.insert(outcome.lane.clone(), delay);
+            self.retry_at.insert(
+                outcome.lane.clone(),
+                Instant::now() + Duration::from_secs(delay),
+            );
         } else {
-            self.backoff = 0;
+            self.backoff.remove(&outcome.lane);
+        }
+        if let Err(error) = cleanup::job_logs(&shared.dir, &shared.config, &self.state, false) {
+            shared.log(&format!("cleanup failed: {error:#}"));
         }
         Ok(None)
     }
 
-    /// Checks what the session reported: runs the verify command of each task that is newly done.
-    fn apply_reports(&mut self, before: &[Task], interrupted: bool) -> Result<Report> {
-        let status_before: HashMap<&str, Status> =
-            before.iter().map(|t| (t.id.as_str(), t.status)).collect();
-        let after = self.dir.queue().tasks()?;
-        let mut report = Report::default();
-        for task in &after {
-            let old = status_before.get(task.id.as_str()).copied();
-            if old.is_none() {
-                report.added += 1;
-            }
-            if old == Some(task.status) {
-                continue;
-            }
-            match task.status {
-                Status::Done => {
-                    if let Some(verify) = task.verify.clone() {
-                        // A check that a stop prevented or cut off says nothing about the work: the task opens
-                        // again without a failed attempt, and is never counted as done unverified.
-                        let checked = if interrupted {
-                            None
-                        } else {
-                            Some(self.run_shell("verify", &verify, Some(task))?)
-                        };
-                        let Some((end, output)) =
-                            checked.filter(|(end, _)| *end != End::Interrupted)
-                        else {
-                            self.dir.queue().update(&task.id, |t| {
-                                t.status = Status::Active;
-                                t.last_failure =
-                                    "Reported done, but the worker stopped before verification."
-                                        .into();
-                                Ok(())
-                            })?;
-                            continue;
-                        };
-                        if !end.succeeded() {
-                            let reason = format!(
-                                "The verify command `{verify}` failed ({}). Output:\n{output}",
-                                end.describe()
-                            );
-                            if self.count_failure(&task.id, &reason)? {
-                                report.blocked += 1;
-                            }
-                            continue;
-                        }
-                    }
-                    report.done += 1;
-                    self.log(&format!("task {} done", task.id));
-                    self.notify(
-                        Level::Good,
-                        &format!("task {} done", task.id),
-                        vec![task.title.clone(), task.result.clone(), self.progress()?],
-                    );
-                    self.after_task(task)?;
-                }
-                Status::Blocked => {
-                    report.blocked += 1;
-                    self.notify_blocked(task);
-                }
-                Status::Open | Status::Active => {}
-            }
-        }
-        Ok(report)
-    }
-
-    /// Records a failed attempt. Returns true when the task has no attempts left and is now blocked.
-    fn count_failure(&mut self, id: &str, reason: &str) -> Result<bool> {
-        let max = self.job.limits.max_attempts;
-        let task = self.dir.queue().update(id, |task| {
-            task.attempts += 1;
-            task.last_failure = reason.to_string();
-            if task.attempts >= max {
-                task.status = Status::Blocked;
-                task.result = format!("Failed {} times. Last: {reason}", task.attempts);
-            } else {
-                // Active: the next session takes it again before new work.
-                task.status = Status::Active;
-                task.result.clear();
-            }
-            Ok(task.clone())
-        })?;
-        let blocked = task.status == Status::Blocked;
-        self.log(&format!(
-            "task {id} failed (attempt {} of {max}){}",
-            task.attempts,
-            if blocked { ": blocked" } else { "" }
-        ));
-        if blocked {
-            self.notify_blocked(&task);
-        }
-        Ok(blocked)
-    }
-
-    fn run_command_task(&mut self, task: &Task) -> Result<()> {
-        let command = task
-            .command
-            .clone()
-            .context("a command task has no command")?;
-        self.set_status(JobStatus::Running, &format!("{} {}", task.id, task.title))?;
-        self.log(&format!("command task {}: {command}", task.id));
-        let (end, output) = self.run_shell("command", &command, Some(task))?;
-        if end == End::Interrupted {
-            return Ok(());
-        }
-        if end.succeeded() {
-            self.dir.queue().finish(&task.id, Status::Done, &output)?;
-            self.no_progress = 0;
-            self.notify(
-                Level::Good,
-                &format!("task {} done", task.id),
-                vec![task.title.clone(), self.progress()?],
-            );
-            return self.after_task(task);
-        }
-        // An agent takes over, and the command becomes the check of its work.
-        self.dir.queue().update(&task.id, |t| {
-            t.kind = Kind::Work;
-            t.verify = Some(command.clone());
-            t.details = format!(
-                "{}\nFix the cause so that this command succeeds: {command}",
-                t.details
-            );
-            Ok(())
-        })?;
-        let reason = format!(
-            "The command `{command}` failed ({}). Output:\n{output}",
-            end.describe()
-        );
-        self.count_failure(&task.id, &reason)?;
-        Ok(())
-    }
-
-    fn try_complete(&mut self, summary: &str) -> Result<Option<Finish>> {
-        let waiting = self
-            .dir
-            .queue()
-            .tasks()?
-            .iter()
-            .any(|t| matches!(t.status, Status::Open | Status::Active));
-        if waiting {
-            self.log("the review completed the job but also added tasks: the tasks run first");
+    fn try_complete(&mut self, summary: &str, number: u32) -> Result<Option<Finish>> {
+        let shared = self.shared.clone();
+        if shared.dir.queue().tasks()?.iter().any(is_waiting) {
+            shared.log("the review completed the job but tasks wait: they run first");
             return Ok(None);
         }
-        if let Some(verify) = self.job.verify.clone() {
-            let (end, output) = self.run_shell("job-verify", &verify, None)?;
-            if end == End::Interrupted {
-                return Ok(self.requested_end());
+        if let Some(verify) = &shared.job.verify {
+            let place = lanes::main_place(&shared.job, number);
+            let (end, output) = shared.run_shell("job-verify", verify, &place, None)?;
+            if end == process::End::Interrupted {
+                return Ok(None);
             }
             if !end.succeeded() {
-                self.log("the job's verify command failed: adding a task to fix it");
-                self.dir.queue().add(NewTask {
+                shared.log("the job's verify command failed: adding a task to fix it");
+                shared.dir.queue().add(NewTask {
                     title: "Fix the failing final verification".into(),
                     details: format!("The job's verify command fails. Output:\n{output}"),
                     acceptance: format!("`{verify}` exits with 0."),
-                    verify: Some(verify),
+                    verify: Some(verify.clone()),
                     priority: true,
                     ..Default::default()
                 })?;
@@ -582,10 +508,11 @@ impl Worker {
         if blocked.is_empty() {
             return Ok(Finish::new(JobStatus::Failed, why));
         }
-        let list: Vec<String> = blocked
+        let mut list: Vec<String> = blocked
             .iter()
             .map(|t| format!("{} {}: {}", t.id, t.title, t.result))
             .collect();
+        list.extend(lanes::unmerged(&self.state));
         Ok(Finish::new(
             JobStatus::NeedsInput,
             format!("{why}.\n{}", list.join("\n")),
@@ -593,45 +520,39 @@ impl Worker {
     }
 
     fn blocked_tasks(&self) -> Result<Vec<Task>> {
-        let mut tasks = self.dir.queue().tasks()?;
+        let mut tasks = self.shared.dir.queue().tasks()?;
         tasks.retain(|t| t.status == Status::Blocked);
         Ok(tasks)
     }
 
-    /// The first usable agent: the one of this phase, then the fallbacks. `Err` holds the earliest time at
-    /// which one of them is usable again.
-    fn choose_agent(
-        &mut self,
-        phase: Phase,
-    ) -> Result<std::result::Result<Chosen, DateTime<Local>>> {
-        let candidates = candidates(&self.job, &self.config, phase);
-        let now = Local::now();
+    /// The first usable agent of a task: its own or the one of the phase, then the fallbacks.
+    fn choose_agent(&self, phase: Phase, task: Option<&Task>) -> Result<Choice> {
+        let shared = &self.shared;
+        let limits = SharedLimits::new(&shared.home).active()?;
         let mut earliest: Option<DateTime<Local>> = None;
         let mut missing = Vec::new();
-        for (name, model) in candidates {
-            let agent = agents::find(&self.config, &name)?;
-            if let Some(until) = self
-                .limited
-                .get(&name)
-                .copied()
-                .filter(|until| *until > now)
-            {
-                earliest = Some(earliest.map_or(until, |e| e.min(until)));
+        for (name, model) in candidates(&shared.job, &shared.config, phase, task) {
+            let agent = agents::find(&shared.config, &name)?;
+            let Some(program) = agent.program() else {
+                missing.push(name);
+                continue;
+            };
+            if let Some(limit) = limits.get(&name) {
+                earliest = Some(earliest.map_or(limit.until, |e| e.min(limit.until)));
+                // With "wait", the task stays with its own agent.
+                if shared.job.on_limit == OnLimit::Wait {
+                    break;
+                }
                 continue;
             }
-            match agent.program() {
-                Some(program) => {
-                    return Ok(Ok(Chosen {
-                        agent,
-                        program,
-                        model,
-                    }));
-                }
-                None => missing.push(name),
-            }
+            return Ok(Choice::Ready(Box::new(Chosen {
+                agent,
+                program,
+                model,
+            })));
         }
         match earliest {
-            Some(until) => Ok(Err(until)),
+            Some(until) => Ok(Choice::Limited(until)),
             None => bail!(
                 "agent not found on PATH: {} (run `autopilot doctor`)",
                 missing.join(", ")
@@ -639,21 +560,39 @@ impl Worker {
         }
     }
 
-    fn agent_limited(&mut self, agent: &str, found: Limit) -> Result<Option<Finish>> {
-        let has_other = [Phase::Plan, Phase::Work, Phase::Review]
-            .iter()
-            .flat_map(|phase| candidates(&self.job, &self.config, *phase))
-            .any(|(name, _)| {
-                name != agent
-                    && self
-                        .limited
-                        .get(&name)
-                        .is_none_or(|until| *until <= Local::now())
-            });
-        let timing = &self.config.worker;
+    /// Records a limit for every worker and says who takes the work over.
+    fn agent_limited(&mut self, outcome: &Outcome, found: Limit) -> Result<Option<Finish>> {
+        let shared = self.shared.clone();
+        let agent = &outcome.agent;
+        let timing = &shared.config.worker;
+        let limits = SharedLimits::new(&shared.home);
+        let active = limits.active()?;
+        let task = match &outcome.task {
+            Some(id) => Some(shared.dir.queue().get(id)?),
+            None => None,
+        };
+        let phase = match &task {
+            None => Phase::Review,
+            Some(task) if task.kind == Kind::Plan => Phase::Plan,
+            Some(_) => Phase::Work,
+        };
+        let successor = (shared.job.on_limit == OnLimit::Reassign)
+            .then(|| {
+                candidates(&shared.job, &shared.config, phase, task.as_ref())
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .find(|name| {
+                        name != agent
+                            && !active.contains_key(name)
+                            && agents::find(&shared.config, name)
+                                .is_ok_and(|a| a.program().is_some())
+                    })
+            })
+            .flatten();
+
         let (line, until) = match found {
             Limit::Credit { line } => {
-                if !has_other {
+                if successor.is_none() {
                     return Ok(Some(Finish::new(
                         JobStatus::Failed,
                         format!("{agent} has no credit left: {line}"),
@@ -665,68 +604,118 @@ impl Worker {
                 )
             }
             Limit::Rate { line, reset } => {
-                let wait = chrono::Duration::seconds(timing.limit_cooldown_seconds as i64);
-                // A margin after the named time; a minimum wait protects against a time that already passed.
+                let cooldown = chrono::Duration::seconds(timing.limit_cooldown_seconds as i64);
+                // A margin after the named time. A time that already passed gives the cooldown.
                 let until = reset
                     .map(|reset| reset + chrono::Duration::minutes(1))
                     .filter(|until| *until > Local::now())
-                    .unwrap_or_else(|| Local::now() + wait);
+                    .unwrap_or_else(|| Local::now() + cooldown);
                 let latest =
                     Local::now() + chrono::Duration::hours(timing.limit_max_wait_hours as i64);
                 (line, until.min(latest))
             }
         };
-        self.limited.insert(agent.to_string(), until);
-        self.log(&format!(
+        limits.set(
+            agent,
+            AgentLimit {
+                until,
+                reason: line.clone(),
+            },
+        )?;
+        shared.log(&format!(
             "{agent} is at a limit until {}: {line}",
             stamp(until)
         ));
-        self.notify(
+        let next = match (&successor, &task) {
+            (Some(next), Some(task)) => {
+                if !outcome.reported {
+                    shared.dir.queue().update(&task.id, |t| {
+                        t.handoff = format!(
+                            "{agent} reached its usage limit while it worked on this task. {next} takes over. Check what is already changed before you go on."
+                        );
+                        Ok(())
+                    })?;
+                }
+                format!("{next} takes over {}.", task.id)
+            }
+            (Some(next), None) => format!("{next} takes over."),
+            (None, _) => format!("The work waits until {}.", stamp(until)),
+        };
+        shared.log(&next);
+        shared.notify(
             Level::Warning,
             &format!("{agent} reached a usage limit"),
-            vec![
-                line,
-                if has_other {
-                    "Another agent of this job takes over.".to_string()
-                } else {
-                    format!("The worker waits until {}.", stamp(until))
-                },
-            ],
+            vec![line, next],
         );
-        self.save_state()?;
         Ok(None)
     }
 
-    fn wait_until(&mut self, until: DateTime<Local>, why: &str) -> Result<()> {
-        self.set_status(
-            JobStatus::Waiting,
-            &format!("{why}; waiting until {}", stamp(until)),
-        )?;
-        let wait = (until - Local::now()).to_std().unwrap_or_default();
-        self.sleep(wait);
-        self.set_status(JobStatus::Running, "resuming")
-    }
-
-    /// Sleeps, but ends early on a stop or pause request and at the hour limit.
-    fn sleep(&self, wait: Duration) {
-        let began = Instant::now();
-        let max = self.job.limits.max_hours * 3600.0;
-        while began.elapsed() < wait
-            && self.requested_end().is_none()
-            && self.started.elapsed().as_secs_f64() < max
-        {
-            thread::sleep(self.poll().min(wait.saturating_sub(began.elapsed())));
+    /// The scheduler keeps looking, so a limit that is cleared by hand takes effect at once.
+    fn wait_for_limit(&mut self, until: DateTime<Local>) -> Result<()> {
+        let current = format!(
+            "every usable agent is at its limit; waiting until {}",
+            stamp(until)
+        );
+        if !self.waiting_note {
+            self.waiting_note = true;
+            self.shared.log(&current);
         }
+        if self.state.status != JobStatus::Waiting || self.state.current != current {
+            self.set_status(JobStatus::Waiting, &current)?;
+        }
+        Ok(())
     }
 
-    fn poll(&self) -> Duration {
-        Duration::from_millis(self.config.worker.poll_millis.max(10))
+    fn heartbeat(&mut self) {
+        let minutes = self.shared.config.notify.heartbeat_minutes;
+        if minutes == 0
+            || self.state.running.is_empty()
+            || self.last_heartbeat.elapsed().as_secs() < minutes.saturating_mul(60)
+        {
+            return;
+        }
+        self.last_heartbeat = Instant::now();
+        let mut lines: Vec<String> = self
+            .state
+            .running
+            .iter()
+            .map(|running| {
+                let file = self
+                    .shared
+                    .dir
+                    .logs_dir()
+                    .join(format!("session-{:04}.status.md", running.number));
+                let now = fs::read_to_string(file)
+                    .ok()
+                    .and_then(|text| text.lines().next().map(str::to_string))
+                    .unwrap_or_default();
+                format!("{} ({}) — {now}", running.label, running.agent)
+            })
+            .collect();
+        lines.push(self.shared.progress().unwrap_or_default());
+        self.shared.notify(Level::Info, "still working", lines);
+    }
+
+    /// Ends the sessions that still run and waits for them.
+    fn drain(&mut self) {
+        if self.state.running.is_empty() {
+            return;
+        }
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        while !self.state.running.is_empty() {
+            // The sender lives in `self`, so this cannot fail while a session runs.
+            let Ok(outcome) = self.receiver.recv() else {
+                break;
+            };
+            self.state.running.retain(|r| r.number != outcome.number);
+        }
+        self.shared.cancel.store(false, Ordering::Relaxed);
     }
 
     fn requested_end(&self) -> Option<Finish> {
-        if self.dir.stop_file().exists() {
+        if self.shared.dir.stop_file().exists() {
             Some(Finish::new(JobStatus::Stopped, "stopped on request"))
-        } else if self.dir.pause_file().exists() {
+        } else if self.shared.dir.pause_file().exists() {
             Some(Finish::new(
                 JobStatus::Paused,
                 "paused on request; `autopilot resume` continues",
@@ -736,77 +725,35 @@ impl Worker {
         }
     }
 
-    fn environment(&self, task: Option<&Task>) -> Result<Vec<(&'static str, OsString)>> {
-        let executable = std::env::current_exe()?;
-        // The agent must find this same autopilot program by name.
-        let mut path: Vec<PathBuf> = executable
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect();
-        if let Some(existing) = std::env::var_os("PATH") {
-            path.extend(std::env::split_paths(&existing));
-        }
-        Ok(vec![
-            ("PATH", std::env::join_paths(path)?),
-            ("AUTOPILOT_HOME", self.home.root().into()),
-            ("AUTOPILOT_JOB", self.job.id.clone().into()),
-            ("AUTOPILOT_BIN", executable.into()),
-            ("AUTOPILOT_SESSION", "1".into()),
-            (
-                "AUTOPILOT_TASK",
-                task.map(|t| t.id.clone()).unwrap_or_default().into(),
-            ),
-        ])
-    }
-
-    /// Runs a hook, verify or command line. Returns the end of its output.
-    fn run_shell(&mut self, name: &str, line: &str, task: Option<&Task>) -> Result<(End, String)> {
-        let id = task.map(|t| t.id.as_str()).unwrap_or("job");
-        let base = format!("{name}-{id}-{:04}", self.state.sessions);
-        let output = self.dir.logs_dir().join(format!("{base}.out"));
-        let errors = self.dir.logs_dir().join(format!("{base}.err"));
-        let running = process::spawn(
-            process::shell_command(line),
-            &self.job.workdir,
-            &self.environment(task)?,
-            &output,
-            &errors,
-        )?;
-        let limit = Duration::from_secs(self.job.limits.verify_minutes.saturating_mul(60));
-        let stop = self.dir.stop_file();
-        let end = running.wait(limit, self.poll(), || stop.exists())?;
-        let text = format!("{}\n{}", limit::tail(&output), limit::tail(&errors));
-        self.log(&format!("{name} ({id}): {}", end.describe()));
-        Ok((end, last_chars(text.trim(), FAILURE_TAIL_CHARS)))
-    }
-
-    fn after_task(&mut self, task: &Task) -> Result<()> {
-        let Some(hook) = self.job.hooks.after_task.clone() else {
-            return Ok(());
-        };
-        let (end, output) = self.run_shell("after_task", &hook, Some(task))?;
-        if !end.succeeded() && end != End::Interrupted {
-            self.notify(
-                Level::Warning,
-                &format!("the after_task hook failed for {}", task.id),
-                vec![end.describe(), output],
-            );
-        }
-        Ok(())
-    }
-
     fn end(&mut self, finish: Finish) -> Result<()> {
-        let mut lines = vec![finish.message.clone(), self.progress().unwrap_or_default()];
-        if finish.status == JobStatus::Completed
-            && let Some(hook) = self.job.hooks.after_job.clone()
-        {
-            let (end, output) = self.run_shell("after_job", &hook, None)?;
-            if !end.succeeded() {
-                lines.push(format!(
-                    "The after_job hook failed ({}): {output}",
-                    end.describe()
-                ));
+        let shared = self.shared.clone();
+        let mut lines = vec![
+            finish.message.clone(),
+            shared.progress().unwrap_or_default(),
+        ];
+        let mut summary = finish.message.clone();
+        if finish.status == JobStatus::Completed {
+            let place = lanes::main_place(&shared.job, self.state.sessions);
+            if let Some(hook) = &shared.job.hooks.after_job {
+                let (end, output) = shared.run_shell("after_job", hook, &place, None)?;
+                if !end.succeeded() {
+                    lines.push(format!(
+                        "The after_job hook failed ({}): {output}",
+                        end.describe()
+                    ));
+                }
+            }
+            let closing = match lanes::close(&shared, &mut self.state) {
+                Ok(closing) => closing,
+                Err(error) => vec![format!("The worktree was not cleaned up: {error:#}")],
+            };
+            for line in &closing {
+                summary.push('\n');
+                summary.push_str(line);
+            }
+            lines.extend(closing);
+            if let Err(error) = cleanup::remove_temp(&shared.job) {
+                shared.log(&format!("the temp folder stays: {error:#}"));
             }
         }
         let level = match finish.status {
@@ -815,75 +762,12 @@ impl Worker {
             JobStatus::NeedsInput => Level::Warning,
             _ => Level::Info,
         };
-        self.state.summary = finish.message.clone();
+        self.state.running.clear();
+        self.state.summary = summary;
         self.set_status(finish.status, "")?;
-        self.log(&format!("{}: {}", finish.status.label(), finish.message));
-        self.notify(level, finish.status.label(), lines);
+        shared.log(&format!("{}: {}", finish.status.label(), finish.message));
+        shared.notify(level, finish.status.label(), lines);
         Ok(())
-    }
-
-    fn progress(&self) -> Result<String> {
-        let tasks = self.dir.queue().tasks()?;
-        let count = |status| tasks.iter().filter(|t| t.status == status).count();
-        Ok(format!(
-            "{} of {} tasks done, {} blocked",
-            count(Status::Done),
-            tasks.len(),
-            count(Status::Blocked)
-        ))
-    }
-
-    fn heartbeat(&self, label: &str) {
-        let now = fs::read_to_string(self.dir.status_file())
-            .ok()
-            .and_then(|text| text.lines().next().map(str::to_string))
-            .unwrap_or_default();
-        self.notify(
-            Level::Info,
-            "still working",
-            vec![label.to_string(), now, self.progress().unwrap_or_default()],
-        );
-    }
-
-    fn notify_blocked(&self, task: &Task) {
-        self.notify(
-            Level::Warning,
-            &format!("task {} is blocked", task.id),
-            vec![
-                task.title.clone(),
-                task.result.clone(),
-                format!(
-                    "After you resolve it: autopilot task reopen {} --job {}, then autopilot start {}",
-                    task.id, self.job.id, self.job.id
-                ),
-            ],
-        );
-    }
-
-    fn notify(&self, level: Level, event: &str, lines: Vec<String>) {
-        let note = Note {
-            level,
-            title: format!("{}: {event}", self.job.title),
-            lines,
-        };
-        let entry = serde_json::json!({
-            "time": store::now(),
-            "event": event,
-            "lines": note.lines,
-        });
-        append(&self.dir.events_file(), &entry.to_string());
-        for (channel, result) in self.notifier.send(&note) {
-            if let Err(error) = result {
-                self.log(&format!("{} note not sent: {error}", channel.name()));
-            }
-        }
-    }
-
-    fn log(&self, message: &str) {
-        let line = format!("{} {message}", store::now());
-        // A background worker has no console, so a failed write here is not an error.
-        let _ = writeln!(std::io::stdout(), "{line}");
-        append(&self.dir.worker_log(), &line);
     }
 
     fn set_status(&mut self, status: JobStatus, current: &str) -> Result<()> {
@@ -895,19 +779,17 @@ impl Worker {
     fn save_state(&mut self) -> Result<()> {
         self.state.run_seconds = self.previous_run_seconds + self.started.elapsed().as_secs();
         self.state.updated = store::now();
-        self.dir.save_state(&self.state)
+        self.shared.dir.save_state(&self.state)
     }
 }
 
-#[derive(Default)]
-struct Report {
-    done: u32,
-    blocked: u32,
-    added: u32,
-}
-
-/// The agents that can run a phase, in order of preference, without repeats.
-fn candidates(job: &Job, config: &Config, phase: Phase) -> Vec<(String, Option<String>)> {
+/// The agents that can run a task or a phase, in order of preference, without repeats.
+fn candidates(
+    job: &Job,
+    config: &Config,
+    phase: Phase,
+    task: Option<&Task>,
+) -> Vec<(String, Option<String>)> {
     let role: &Role = match phase {
         Phase::Plan => &job.roles.plan,
         Phase::Work => &job.roles.work,
@@ -919,76 +801,51 @@ fn candidates(job: &Job, config: &Config, phase: Phase) -> Vec<(String, Option<S
         .clone()
         .or_else(|| config.default_agent.clone())
         .unwrap_or_else(|| "claude".to_string());
-    let name = role.agent.clone().unwrap_or_else(|| base.clone());
+    let role_agent = role.agent.clone().unwrap_or_else(|| base.clone());
     // The default model belongs to the default agent, so another agent does not get it.
-    let model = role
+    let role_model = role
         .model
         .clone()
-        .or_else(|| default.model.clone().filter(|_| name == base));
-    let mut list = vec![(name, model)];
-    for fallback in &job.fallback {
-        if let Some(agent) = &fallback.agent {
-            list.push((agent.clone(), fallback.model.clone()));
+        .or_else(|| default.model.clone().filter(|_| role_agent == base));
+    let own_agent = task.and_then(|t| t.agent.clone());
+    let own_model = task.and_then(|t| t.model.clone());
+    let first = match own_agent {
+        Some(agent) => {
+            let model = own_model.or_else(|| role_model.filter(|_| agent == role_agent));
+            (agent, model)
         }
+        None => (role_agent, own_model.or(role_model)),
+    };
+    let mut list = vec![first];
+    if job.fallback.is_empty() {
+        list.extend(config.fallback_agents.iter().map(|a| (a.clone(), None)));
+    } else {
+        list.extend(job.fallback.iter().filter_map(|fallback| {
+            fallback
+                .agent
+                .clone()
+                .map(|agent| (agent, fallback.model.clone()))
+        }));
     }
     let mut seen = HashSet::new();
     list.retain(|(name, _)| seen.insert(name.clone()));
     list
 }
 
-/// Every agent that the job can use.
-pub fn agents_of(job: &Job, config: &Config) -> Vec<String> {
-    let mut names: Vec<String> = [Phase::Plan, Phase::Work, Phase::Review]
+/// Every agent that the job and these tasks can use.
+pub fn agents_of(job: &Job, tasks: &[Task], config: &Config) -> Vec<String> {
+    let phases = [Phase::Plan, Phase::Work, Phase::Review];
+    let mut names: Vec<String> = phases
         .iter()
-        .flat_map(|phase| candidates(job, config, *phase))
+        .flat_map(|phase| candidates(job, config, *phase, None))
+        .chain(
+            tasks
+                .iter()
+                .flat_map(|task| candidates(job, config, Phase::Work, Some(task))),
+        )
         .map(|(name, _)| name)
         .collect();
     names.sort();
     names.dedup();
     names
-}
-
-fn append(path: &Path, line: &str) {
-    let result = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| writeln!(file, "{line}"));
-    if let Err(error) = result {
-        eprintln!("cannot write {}: {error}", path.display());
-    }
-}
-
-fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("cannot remove {}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn read_optional(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn last_chars(text: &str, count: usize) -> String {
-    let skip = text.chars().count().saturating_sub(count);
-    text.chars().skip(skip).collect()
-}
-
-fn stamp(time: DateTime<Local>) -> String {
-    time.format("%Y-%m-%d %H:%M").to_string()
-}
-
-pub fn duration_text(seconds: u64) -> String {
-    match seconds {
-        0..=59 => format!("{seconds} s"),
-        60..=3599 => format!("{} min", seconds / 60),
-        _ => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
-    }
 }

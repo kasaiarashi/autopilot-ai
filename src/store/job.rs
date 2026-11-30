@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// What the user asked for. Written once, when the job is created.
@@ -10,7 +11,22 @@ pub struct Job {
     pub goal: String,
     /// How a reviewer can tell that the goal is met.
     pub acceptance: String,
+    /// Where the sessions of the main lane work: the project folder, or its place in the job's worktree.
     pub workdir: PathBuf,
+    /// The folder the user created the job in. Empty in jobs of version 0.1.
+    #[serde(default)]
+    pub project: PathBuf,
+    /// Set when the job works in its own git worktree.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
+    /// The folder for the sessions' temporary files.
+    pub temp: PathBuf,
+    /// How the sessions deliver to Perforce.
+    #[serde(default)]
+    pub perforce: Delivery,
+    /// What happens to a task when its agent reaches a usage limit.
+    #[serde(default)]
+    pub on_limit: OnLimit,
     pub created: String,
     #[serde(default)]
     pub roles: Roles,
@@ -27,6 +43,54 @@ pub struct Job {
     /// A shell command that must pass before the job counts as complete.
     #[serde(default)]
     pub verify: Option<String>,
+}
+
+impl Job {
+    pub fn project(&self) -> &PathBuf {
+        if self.project.as_os_str().is_empty() {
+            &self.workdir
+        } else {
+            &self.project
+        }
+    }
+}
+
+/// The job's own git worktree. The worker commits there after each task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Worktree {
+    /// The repository that the user works in.
+    pub repo: PathBuf,
+    pub root: PathBuf,
+    pub branch: String,
+    /// The path of the project folder inside the repository.
+    #[serde(default)]
+    pub subdir: PathBuf,
+    /// Keep the worktree when the job is complete. The branch is always kept.
+    #[serde(default)]
+    pub keep: bool,
+}
+
+/// What a session does in Perforce with the files it changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// The project is not in Perforce, or the sessions must not use it.
+    #[default]
+    Off,
+    /// A numbered changelist per task, left pending for the user.
+    Changelist,
+    /// A numbered changelist per task, submitted by the session once the work is verified.
+    Submit,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnLimit {
+    /// Another agent of the fallback list takes the task over.
+    #[default]
+    Reassign,
+    /// The task waits for its own agent.
+    Wait,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -61,6 +125,8 @@ pub struct Limits {
     /// Sessions in a row without a finished task before the worker gives up.
     pub max_no_progress: u32,
     pub verify_minutes: u64,
+    /// Sessions that may run at the same time, each in a different lane.
+    pub max_parallel: u32,
 }
 
 impl Default for Limits {
@@ -73,6 +139,7 @@ impl Default for Limits {
             max_review_rounds: 3,
             max_no_progress: 5,
             verify_minutes: 30,
+            max_parallel: 4,
         }
     }
 }
@@ -81,6 +148,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Hooks {
+    /// Runs in each new worktree, for example to install dependencies.
+    pub worktree_setup: Option<String>,
     pub before_session: Option<String>,
     pub after_task: Option<String>,
     pub after_job: Option<String>,
@@ -128,4 +197,30 @@ pub struct JobState {
     pub current: String,
     pub summary: String,
     pub updated: String,
+    /// The sessions that run now.
+    pub running: Vec<RunningSession>,
+    /// The worktrees of the side lanes that exist.
+    pub lanes: BTreeMap<String, LaneState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningSession {
+    pub number: u32,
+    /// Empty for the review.
+    pub task: String,
+    pub lane: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub label: String,
+    /// Unix time in seconds.
+    pub started: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaneState {
+    pub root: PathBuf,
+    pub branch: String,
+    /// The task that resolves a merge conflict of this lane.
+    pub conflict_task: Option<String>,
 }

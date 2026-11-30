@@ -9,8 +9,13 @@
     "plan": { "agent": "claude", "model": "opus" },
     "review": { "agent": "agy" }
   },
-  "fallback": [{ "agent": "agy" }],
-  "rules": ["Do not commit."],
+  "fallback": [{ "agent": "agy" }, { "agent": "cursor" }],
+  "on_limit": "reassign",
+  "worktree": false,
+  "keep_worktree": false,
+  "temp_dir": null,
+  "perforce": null,
+  "rules": ["Use the project's commit message style."],
   "limits": {
     "max_sessions": 50,
     "max_hours": 24,
@@ -18,9 +23,11 @@
     "max_attempts": 3,
     "max_review_rounds": 3,
     "max_no_progress": 5,
-    "verify_minutes": 30
+    "verify_minutes": 30,
+    "max_parallel": 4
   },
   "hooks": {
+    "worktree_setup": "npm ci",
     "before_session": null,
     "after_task": null,
     "after_job": null
@@ -31,13 +38,25 @@
       "id": "T1",
       "title": "Write the CSV serializer",
       "kind": "work",
+      "lane": "api",
+      "agent": "claude",
+      "model": "sonnet",
       "details": "Where, what and why.",
       "acceptance": "Quotes, commas and newlines are escaped, with tests.",
       "verify": "npm test"
     },
     {
+      "id": "T2",
       "title": "Add the Export button",
+      "lane": "ui",
+      "agent": "agy",
       "acceptance": "The button downloads the filtered rows."
+    },
+    {
+      "id": "T3",
+      "title": "Connect the button to the serializer",
+      "depends_on": ["T1", "T2"],
+      "verify": "npm test"
     }
   ]
 }

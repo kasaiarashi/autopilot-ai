@@ -1,6 +1,6 @@
 # autopilot
 
-Hand a task to your AI coding agent and walk away. `autopilot` runs fresh agent sessions one after another in the background until the goal is met, and posts progress to Microsoft Teams or Slack.
+Hand a task to your AI coding agent and walk away. `autopilot` runs fresh agent sessions in the background, one after another or in parallel, until the goal is met, and posts progress to Microsoft Teams, Slack or ntfy.
 
 ```
 /autopilot add CSV export to the report page, with tests
@@ -8,7 +8,7 @@ Hand a task to your AI coding agent and walk away. `autopilot` runs fresh agent 
 
 The session you are in asks what it needs to know, writes the tasks, shows them to you and, after your yes, starts the worker. You can then close it.
 
-> **Warning:** the worker runs agents **unattended with every tool permission approved automatically**. They can run any command on your computer with your rights, and by default they edit your project folder in place. Use it only on projects and machines where you accept that.
+> **Warning:** the worker runs agents **unattended with every tool permission approved automatically**. They can run any command on your computer with your rights, and by default they edit your project folder in place. In a Perforce workspace they also **submit** by default. Use it only on projects and machines where you accept that.
 
 ## Install
 
@@ -64,66 +64,178 @@ The agent must be able to read a file and run shell commands without asking.
 
 1. A **job** has a goal, an acceptance text and a queue of **tasks**.
 2. The worker gives each task to a fresh agent session, with the goal, the task and shared notes.
-3. The session reports with `autopilot task done`, `block` or `add`.
+3. The session reports with `autopilot task done`, `block` or `add`. It can report only its own task.
 4. If a task has a **verify** command, the worker runs it. A failure opens the task again with the output attached. After 3 failed attempts the task is blocked and you are told.
-5. When the queue is empty, a **review session** checks the goal. It adds tasks or completes the job.
+5. When nothing is waiting, a **review session** checks the goal. It adds tasks or completes the job.
 
 The job ends as **completed**, **needs input** (only you can unblock what is left), **failed** (a limit was reached), **paused** or **stopped**. Limits on sessions, hours, review rounds and sessions without progress keep it from running forever.
 
-At a **usage limit** the worker switches to a fallback agent, or waits for the reset time.
+You can run one job per project at the same time, in as many projects as you like. `autopilot status --all` lists them.
+
+## Agent and model per task
+
+Each task can name its own agent and model:
+
+```json
+{ "title": "Write the API", "agent": "claude", "model": "opus" },
+{ "title": "Write the docs", "agent": "agy" }
+```
+
+Change it later with `autopilot task set T2 --agent cursor`.
+
+## Parallel work
+
+Tasks run in **lanes**. Tasks of one lane run one after another and **share one folder**. Different lanes run **at the same time**, each in its own git worktree.
+
+```json
+"tasks": [
+  { "id": "T1", "title": "API", "lane": "api", "agent": "claude" },
+  { "id": "T2", "title": "UI",  "lane": "ui",  "agent": "agy" },
+  { "id": "T3", "title": "Connect them", "depends_on": ["T1", "T2"] }
+]
+```
+
+- Tasks without a lane form the main lane.
+- A plan with lanes needs a git repository. The whole job then works in its own worktree on the branch `autopilot/<job>`, so your checkout is never merged into. Uncommitted changes are not carried over.
+- The worker commits after each task. When all tasks of a lane are done, it merges the lane into the job branch and **removes the lane's worktree and branch**. A merge conflict becomes a task that an agent resolves.
+- When the job is complete, its worktree is removed. The branch stays: `git merge autopilot/<job>` takes the work over.
+- A lane with a blocked task is not merged, and its worktree stays so that nothing is lost.
+- `limits.max_parallel` (default 4) caps the sessions that run at once. The hook `worktree_setup` runs in each new worktree.
+
+Without lanes (and without `--worktree`) a job works **in place**.
+
+## Usage limits
+
+The worker reads a limit from the agent's stream (Claude Code reports it with its reset time) or from its error output. Then:
+
+- the limit is **recorded for all jobs**, so no other job tries that agent;
+- the task **moves to the next fallback agent**, which is told to check the partial work;
+- without a free fallback, or with `"on_limit": "wait"`, the work waits until the reset.
+
+A refused session costs no attempt. Set fallbacks per job (`"fallback"`) or for all jobs:
+
+```sh
+autopilot config set fallback-agents agy,cursor
+autopilot limits               # who is limited, until when
+autopilot limits clear claude  # your quota came back early
+```
+
+Custom agents can add their own patterns with `limit_patterns = ["regex"]`.
+
+## Watching
+
+```sh
+autopilot status           # progress, who works on what, the latest output
+autopilot status --watch   # the same, refreshed
+autopilot watch            # follow what the agents do, as it happens
+autopilot watch --task T2  # the last session of one task
+autopilot logs -f          # what the worker does
+```
+
+Every session writes a readable transcript to `logs/session-NNNN.log` in the job folder: what the agent says, the tools it calls and the start of their results. Live output works with `claude`, `agy` and `cursor`; other agents are shown as they print. Colors are left out in pipes and with `NO_COLOR`.
+
+## Perforce
+
+In a Perforce workspace, a job works in place and **the agents run the `p4` commands themselves**: they open their files in the task's changelist, verify, sync, resolve and **submit**.
+
+| `perforce` | What a session does |
+|---|---|
+| `submit` (default in a workspace) | Submits each task's changelist once its work is verified. |
+| `changelist` | Leaves each changelist pending for you to review and submit. |
+| `off` | Does not use Perforce. |
+
+Set it in the plan, with `job create --perforce changelist`, or with `autopilot config set perforce changelist [--project]`.
+
+Safeguards:
+
+- **The worker creates each task's changelist**, empty. The usual `p4 change -o | p4 change -i` would move every file of your default changelist into it.
+- The session gets the list of files that were open before it started, and rules that forbid reverting, cleaning or submitting anything but its own changelist.
+- The worker asks the server whether the reported changelist is really submitted (or pending), and whether it belongs to the task. **If it holds a file that was open before the session, the task is blocked and you are alerted.** In `submit` mode that check comes after the submit: it tells you, it cannot take it back. The rules are instructions to an agent with full permissions, not a sandbox. Use `changelist` if you want to look first.
+- A task's `verify` command is your best guard: sessions are told to run it before they submit.
+
+Lanes and `--worktree` use git worktrees, so Perforce jobs cannot use them. Log in with `p4 login` before you start; sessions never try to log in.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
+| `autopilot init` | Create `.autopilot/` in a project. |
 | `autopilot job create --from plan.json [--start] [--worktree]` | Create a job. `autopilot schema` prints an example plan. |
-| `autopilot status [--all]` | How far the job is. |
-| `autopilot logs [-f]` | The worker log. |
-| `autopilot pause` / `resume` | Stop after the current session, and go on. |
-| `autopilot stop` | End the worker and its session now. |
+| `autopilot status [--all] [--watch]` | How far the job is. |
+| `autopilot watch [--task T2]` / `logs [-f]` | The agents' output / the worker log. |
+| `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
+| `autopilot stop [--all]` | End the worker and its sessions now. |
 | `autopilot task order "also update the docs"` | Add work that runs next. |
-| `autopilot task list` / `add` / `reopen <id>` | Manage the queue. |
+| `autopilot task list` / `add` / `set` / `reopen <id>` | Manage the queue. |
+| `autopilot limits [clear]` | Usage limits of the agents. |
+| `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
+| `autopilot job list` / `remove <id>` | All jobs; delete one. |
 | `autopilot start [job]` / `run [job]` | Start in the background, or run in this terminal. |
 
-Commands without a job id use the newest job of the current folder. The same words work in chat: `/autopilot status`, `/autopilot pause`, `/autopilot add ...`.
+Commands without a job id use the running or newest job of the current project. The same words work in chat: `/autopilot status`, `/autopilot pause`, `/autopilot add ...`.
 
 ## Plan file
 
 Beyond the title, goal, acceptance and tasks, a plan can set:
 
 - `agent`, `model`, and `roles` for a different agent or model to `plan`, `work` and `review`.
-- `fallback`: agents that take over at a usage limit.
-- `rules`: instructions for every session. By default sessions do not commit or push, and do not discard changes they did not make. These are instructions to the agent, not a sandbox.
+- Per task: `agent`, `model`, `lane`, `depends_on` (earlier task ids), `verify`, and `kind`: `work` (default), `plan` (investigate and write tasks) or `command` (a shell command the worker runs without an agent).
+- `fallback` and `on_limit` (`reassign` or `wait`).
+- `worktree`, `keep_worktree`, `temp_dir`, `perforce`.
+- `rules`: instructions for every session. By default sessions do not commit or push (outside Perforce and job worktrees), and do not discard changes they did not make. These are instructions to the agent, not a sandbox.
 - `verify`: a command that must pass before the job is complete.
-- `limits`: `max_sessions`, `max_hours`, `session_minutes`, `max_attempts`, `max_review_rounds`, `max_no_progress`, `verify_minutes`.
-- `hooks`: `before_session`, `after_task` and `after_job` shell commands, for example for Perforce or deployment steps. A failing `before_session` hook ends the job.
-- Task `kind`: `work` (default), `plan` (investigate and write tasks) or `command` (a shell command the worker runs without an agent).
+- `limits`: `max_sessions`, `max_hours`, `session_minutes`, `max_attempts`, `max_review_rounds`, `max_no_progress`, `verify_minutes`, `max_parallel`.
+- `hooks`: `worktree_setup`, `before_session`, `after_task`, `after_job`. A failing `before_session` hook ends the job.
 
 Verify commands, command tasks and hooks run with `cmd` on Windows and `sh` elsewhere.
 
-`--worktree` makes the job work in a new git worktree on the branch `autopilot/<job>` and commit there. Uncommitted changes are not carried over. Without it, one worker at a time can run in a folder.
+## Teams, Slack and ntfy
 
-## Teams and Slack
-
-Notes go out when a job starts, finishes, pauses or fails, when a task is done or blocked, at usage limits, and every 30 minutes while a session runs. They are one-way.
+Notes go out when a job starts, finishes, pauses or fails, when a task is done or blocked, at usage limits and merge conflicts, and every 30 minutes while sessions run. They are one-way.
 
 - **Teams:** in the channel, open **…** → **Workflows** and create a flow from the template *Send webhook alerts to a channel*. Copy its URL.
 - **Slack:** create an app with [incoming webhooks](https://api.slack.com/messaging/webhooks) and copy the URL.
+- **ntfy:** pick a topic name that nobody can guess and subscribe to it in the [ntfy](https://ntfy.sh) app. The setting is the topic URL, such as `https://ntfy.sh/<topic>`; your own server works too.
 
 ```sh
 autopilot config set teams-webhook -     # paste the URL, press Enter
 autopilot config set slack-webhook -
+autopilot config set ntfy-url -
+autopilot config set ntfy-token -        # only for a protected topic
 autopilot config set heartbeat-minutes 15
 autopilot notify test
 ```
 
-`AUTOPILOT_TEAMS_WEBHOOK` and `AUTOPILOT_SLACK_WEBHOOK` override the config file. The worker keeps the URLs out of job folders and logs and removes these variables from agent sessions. An agent with full permissions can still read your files, including `config.toml`.
+`AUTOPILOT_TEAMS_WEBHOOK`, `AUTOPILOT_SLACK_WEBHOOK`, `AUTOPILOT_NTFY_URL` and `AUTOPILOT_NTFY_TOKEN` override the config file. The worker keeps these secrets out of job folders and logs and removes the variables from agent sessions. An agent with full permissions can still read your files, including `config.toml`.
 
-Notes contain task titles, results and short error output. Do not point them at a channel that must not see these.
+Notes contain task titles, results and short error output. Do not point them at a channel that must not see these. On the public ntfy server, anyone who knows a topic name can read it.
 
-## Files
+## Files and settings
 
-Everything is in `~/.autopilot/` (or `AUTOPILOT_HOME`), outside your project: `config.toml` and one folder per job under `jobs/`, with the tasks, notes, prompts and session logs.
+A project's data is in the project:
+
+```
+<project>/.autopilot/
+  config.toml      settings of this project
+  .gitignore       keeps the whole folder out of git
+  jobs/<job>/      tasks.json, notes.md, state, worker.log, logs/
+  temp/<job>/      the agents' temporary files, removed when the job completes
+```
+
+Sessions are told to put every temporary file in `temp/<job>/`, and it is also their `TEMP` and `TMPDIR`. To use another place: `--temp-dir`, `"temp_dir"` in the plan, or `autopilot config set temp-dir <path> [--project]`.
+
+`~/.autopilot/` (or `AUTOPILOT_HOME`) holds your own `config.toml`, the list of jobs created on this computer, usage limits, locks and git worktrees (`worktree-dir` moves those).
+
+The project's `config.toml` goes over yours. Because it can arrive with a repository, it **cannot define agents or set Teams, Slack or ntfy addresses**, and a job folder that is not on this computer's list is never run. To share the project settings: `git add -f .autopilot/config.toml`.
+
+### Cleanup
+
+Old logs do not pile up. The worker keeps the logs of the last 30 sessions of a job for up to 14 days, caps each transcript at 5 MB (plus one older part), rotates its own log, removes left-over worktrees that hold no uncommitted changes, and deletes completed jobs after 30 days. Branches that are not merged are never deleted.
+
+```sh
+autopilot config set keep-sessions 10   # also: log-days, job-days, max-transcript-mb; 0 turns a rule off
+autopilot clean --dry-run
+```
 
 A worker does not restart after a reboot. Run `autopilot resume`.
 
@@ -133,6 +245,8 @@ A worker does not restart after a reboot. Run `autopilot resume`.
 cargo build --release
 cargo test
 ```
+
+The Perforce tests run when `AUTOPILOT_TEST_P4D` names a `p4d` program (and `p4` is on `PATH`). They use a throwaway server over `rsh:`, which opens no port.
 
 A tag such as `v0.1.0` that matches `Cargo.toml` builds Windows, Linux and macOS binaries (x86_64 and arm64) and publishes them as a GitHub Release.
 

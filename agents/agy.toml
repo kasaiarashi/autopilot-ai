@@ -1,7 +1,8 @@
 name = "agy"
 display = "Antigravity CLI"
 commands = ["agy"]
-args = ["-p", "{prompt}", "--dangerously-skip-permissions", "--add-dir", "{job_dir}"]
+args = ["-p", "{prompt}", "--dangerously-skip-permissions", "--output-format", "stream-json", "--add-dir", "{job_dir}", "--add-dir", "{temp_dir}"]
+stream = "agy"
 model_args = ["--model", "{model}"]
 tested = true
 skill_dir = ".gemini/config/skills"

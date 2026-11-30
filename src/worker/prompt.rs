@@ -1,12 +1,16 @@
 //! The instructions of one session. They are written to a file; the agent's command line only names it.
 
-use crate::store::{Job, JobDir, Kind, Status, Task};
+use crate::store::{Delivery, Job, JobDir, Kind, Status, Task};
 use std::fmt::Write;
+use std::path::Path;
 
 const BASE: &str = include_str!("../../templates/session.md");
 const PLAN: &str = include_str!("../../templates/plan.md");
 const WORK: &str = include_str!("../../templates/work.md");
 const REVIEW: &str = include_str!("../../templates/review.md");
+const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
+const P4_SUBMIT: &str = include_str!("../../templates/p4-submit.md");
+const P4_CHANGELIST: &str = include_str!("../../templates/p4-changelist.md");
 /// How many finished tasks a session sees.
 const DONE_SHOWN: usize = 10;
 
@@ -16,8 +20,15 @@ pub struct Session<'a> {
     /// `None` for a review session.
     pub task: Option<&'a Task>,
     pub tasks: &'a [Task],
-    pub session_minutes: u64,
-    pub program: &'a str,
+    /// The folder this session works in: the project, or the worktree of its lane.
+    pub folder: &'a Path,
+    pub status_file: &'a Path,
+    /// What the worker has to tell this session.
+    pub note: &'a str,
+    /// The list of files that were open in Perforce before this session.
+    pub p4_baseline: &'a Path,
+    /// The changelist of the task.
+    pub p4_changelist: Option<u32>,
 }
 
 pub fn build(session: &Session) -> String {
@@ -30,12 +41,25 @@ pub fn build(session: &Session) -> String {
     // Fixed values are replaced in the templates only; text of the user or an agent is added afterwards.
     let fill = |template: &str| {
         template
-            .replace("{{autopilot}}", session.program)
+            // The worker puts its own folder first on the session's PATH.
+            .replace("{{autopilot}}", "autopilot")
             .replace("{{notes}}", &dir.notes_file().display().to_string())
-            .replace("{{status}}", &dir.status_file().display().to_string())
-            .replace("{{scratch}}", &dir.root().join("tmp").display().to_string())
-            .replace("{{minutes}}", &session.session_minutes.to_string())
+            .replace("{{status}}", &session.status_file.display().to_string())
+            .replace("{{scratch}}", &job.temp.display().to_string())
+            .replace("{{minutes}}", &job.limits.session_minutes.to_string())
             .replace("{{task_id}}", task.map(|t| t.id.as_str()).unwrap_or(""))
+            .replace("{{job_id}}", &job.id)
+            .replace(
+                "{{p4_changelist}}",
+                &session
+                    .p4_changelist
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            )
+            .replace(
+                "{{p4_baseline}}",
+                &session.p4_baseline.display().to_string(),
+            )
     };
     let mut text = fill(BASE);
     text.push('\n');
@@ -45,10 +69,24 @@ pub fn build(session: &Session) -> String {
         text,
         "\n## The job: {}\n\nWorking directory: {}\n\n### Goal\n{}\n\n### The goal is met when\n{}\n",
         job.title,
-        job.workdir.display(),
+        session.folder.display(),
         job.goal.trim(),
         job.acceptance.trim()
     );
+    if let Some(tree) = &job.worktree {
+        let _ = write!(
+            text,
+            "\n### Git\nThe job works in its own git worktree. The job branch is `{}`. The worker commits your changes after each task, so do not commit, switch branches or push unless a task or a rule says so.\n",
+            tree.branch
+        );
+        if let Some(task) = task.filter(|t| !t.lane.is_empty()) {
+            let _ = writeln!(
+                text,
+                "You work in the lane `{}`, a separate worktree. Other lanes work at the same time: stay inside your working directory and change only what your task needs, so that the lanes merge cleanly.\n",
+                task.lane
+            );
+        }
+    }
     if !job.rules.is_empty() {
         text.push_str("\n### Rules of this job (they override the general rules)\n");
         for rule in &job.rules {
@@ -74,6 +112,9 @@ pub fn build(session: &Session) -> String {
                 "\n### Verification\nAfter your session the worker runs this command in the working directory with {shell}. It must exit with 0, or the task opens again:\n\n    {verify}\n"
             );
         }
+        if !task.handoff.is_empty() {
+            let _ = write!(text, "\n### Handover\n{}\n", task.handoff);
+        }
         if !task.last_failure.is_empty() {
             let _ = write!(
                 text,
@@ -82,6 +123,29 @@ pub fn build(session: &Session) -> String {
                 task.last_failure.trim()
             );
         }
+    }
+
+    // After the task, so that the delivery steps can speak of its verification.
+    match (job.perforce, task) {
+        (Delivery::Off, _) => {}
+        (_, None) => text.push_str(
+            "\n## Perforce\nThis project is in Perforce. In this review, do not edit, open or submit anything. A task that is missing or wrong gets a new task.\n",
+        ),
+        (_, Some(task)) if task.kind == Kind::Plan => text.push_str(
+            "\n## Perforce\nThis project is in Perforce. Planning changes no files, so make no changelist, and report with `--no-changes`.\n",
+        ),
+        (delivery, Some(_)) => {
+            text.push_str(&fill(P4_COMMON));
+            text.push_str(&fill(if delivery == Delivery::Submit {
+                P4_SUBMIT
+            } else {
+                P4_CHANGELIST
+            }));
+        }
+    }
+
+    if !session.note.is_empty() {
+        let _ = write!(text, "\n## From the worker\n{}\n", session.note);
     }
 
     text.push_str("\n## The queue\n");

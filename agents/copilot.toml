@@ -2,6 +2,6 @@
 name = "copilot"
 display = "GitHub Copilot CLI"
 commands = ["copilot"]
-args = ["-p", "{prompt}", "--allow-all", "--no-ask-user", "--add-dir", "{job_dir}"]
+args = ["-p", "{prompt}", "--allow-all", "--no-ask-user", "--add-dir", "{job_dir}", "--add-dir", "{temp_dir}"]
 model_args = ["--model", "{model}"]
 skill_dir = ".copilot/skills"

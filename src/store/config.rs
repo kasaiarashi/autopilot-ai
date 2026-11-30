@@ -1,17 +1,33 @@
-use super::{Home, write_atomic};
+use super::{Delivery, Home, Project, write_atomic};
 use crate::agents::AgentOverride;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
-/// The user's settings (`config.toml`). Webhook URLs are secrets: they stay here and never go into a job folder.
+/// The settings: the user's `config.toml`, with the project's `.autopilot/config.toml` over it. Webhook
+/// URLs are secrets: they belong in the user's file and never go into a job folder.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The agent for jobs that name none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    /// Agents that take over, in order, when a job's agent is at its usage limit and the job names no fallback.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallback_agents: Vec<String>,
+    /// Where the sessions keep temporary files, instead of `.autopilot/temp`. A relative path starts at the
+    /// project folder. Each job gets its own folder in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_dir: Option<String>,
+    /// What sessions do in Perforce. Unset: `submit` when the project is in a Perforce workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perforce: Option<Delivery>,
+    /// Where job and lane worktrees are made, instead of the autopilot home.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_dir: Option<String>,
     pub notify: NotifyConfig,
+    pub cleanup: CleanupConfig,
     pub worker: WorkerTiming,
     /// Changes to built-in agents, and user-defined agents.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -25,6 +41,11 @@ pub struct NotifyConfig {
     pub teams_webhook: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_webhook: Option<String>,
+    /// An ntfy topic URL, such as https://ntfy.sh/my-secret-topic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ntfy_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ntfy_token: Option<String>,
     /// Minutes between "still working" notes. 0 turns them off.
     pub heartbeat_minutes: u64,
 }
@@ -34,7 +55,34 @@ impl Default for NotifyConfig {
         Self {
             teams_webhook: None,
             slack_webhook: None,
+            ntfy_url: None,
+            ntfy_token: None,
             heartbeat_minutes: 30,
+        }
+    }
+}
+
+/// How long logs and finished jobs are kept. 0 turns a rule off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CleanupConfig {
+    /// Sessions of one job whose logs are kept.
+    pub keep_sessions: usize,
+    /// Session logs older than this are deleted.
+    pub log_days: u64,
+    /// Completed jobs older than this are deleted.
+    pub job_days: u64,
+    /// The size at which a session transcript starts over. One older part is kept.
+    pub max_transcript_mb: u64,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            keep_sessions: 30,
+            log_days: 14,
+            job_days: 30,
+            max_transcript_mb: 5,
         }
     }
 }
@@ -67,30 +115,35 @@ impl Default for WorkerTiming {
 }
 
 impl Config {
+    /// The user's own settings.
     pub fn load(home: &Home) -> Result<Self> {
         let path = home.config_file();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()));
-            }
+        let Some((text, _)) = read_table(&path)? else {
+            return Ok(Self::default());
         };
-        // The parser's message quotes the line it failed on, which can hold a webhook URL: report only the position.
-        toml::from_str(&text).map_err(|error: toml::de::Error| {
-            let line = error
-                .span()
-                .map(|span| text[..span.start.min(text.len())].lines().count().max(1));
-            anyhow::anyhow!(
-                "{} is not valid{}: {}",
-                path.display(),
-                line.map(|line| format!(" near line {line}"))
-                    .unwrap_or_default(),
-                error.message()
-            )
-        })
+        // Read from the text, so that an error names its line.
+        toml::from_str(&text).map_err(|error| invalid(&path, &text, &error))
+    }
+
+    /// The user's settings with the project's over them.
+    pub fn for_project(home: &Home, project: &Project) -> Result<Self> {
+        let user = Self::load(home)?;
+        // A project that is the user's home folder shares its folder with the autopilot home.
+        if project.is_home(home) {
+            return Ok(user);
+        }
+        let path = project.config_file();
+        let Some((text, table)) = read_table(&path)? else {
+            return Ok(user);
+        };
+        refuse_user_only(&path, &table)?;
+        // Checks the names and types in the project file by itself, for a clear message.
+        toml::from_str::<Self>(&text).map_err(|error| invalid(&path, &text, &error))?;
+        let mut merged = toml::Table::try_from(&user)?;
+        merge(&mut merged, table);
+        merged
+            .try_into()
+            .map_err(|error: toml::de::Error| anyhow::anyhow!("{}: {error}", path.display()))
     }
 
     pub fn save(&self, home: &Home) -> Result<()> {
@@ -103,4 +156,71 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// What only the user's own file may set. A project file can arrive with a cloned repository: it must not
+/// choose programs to run, or send notes to a stranger.
+const USER_ONLY_NOTIFY: [&str; 4] = ["teams_webhook", "slack_webhook", "ntfy_url", "ntfy_token"];
+
+fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
+    let secret = table
+        .get("notify")
+        .and_then(toml::Value::as_table)
+        .and_then(|notify| {
+            USER_ONLY_NOTIFY
+                .iter()
+                .find(|key| notify.contains_key(**key))
+        });
+    let found = if table.contains_key("agents") {
+        Some("agents".to_string())
+    } else {
+        secret.map(|key| format!("notify.{key}"))
+    };
+    if let Some(key) = found {
+        bail!(
+            "{}: `{key}` is allowed only in your own config (`autopilot config set` without --project)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn merge(into: &mut toml::Table, from: toml::Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(old)), toml::Value::Table(new)) => merge(old, new),
+            (_, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
+}
+
+/// `None` when the file does not exist.
+fn read_table(path: &Path) -> Result<Option<(String, toml::Table)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|error| invalid(path, &text, &error))?;
+    Ok(Some((text, table)))
+}
+
+// The parser's message quotes the line it failed on, which can hold a webhook URL: report only the position.
+fn invalid(path: &Path, text: &str, error: &toml::de::Error) -> anyhow::Error {
+    let line = error
+        .span()
+        .map(|span| text[..span.start.min(text.len())].lines().count().max(1));
+    anyhow::anyhow!(
+        "{} is not valid{}: {}",
+        path.display(),
+        line.map(|line| format!(" near line {line}"))
+            .unwrap_or_default(),
+        error.message()
+    )
 }

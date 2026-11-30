@@ -1,7 +1,8 @@
 name = "cursor"
 display = "Cursor CLI"
 commands = ["cursor-agent", "agent"]
-args = ["-p", "{prompt}", "--yolo", "--trust"]
+args = ["-p", "{prompt}", "--yolo", "--trust", "--output-format", "stream-json"]
+stream = "cursor"
 model_args = ["--model", "{model}"]
 tested = true
 skill_dir = ".cursor/skills"

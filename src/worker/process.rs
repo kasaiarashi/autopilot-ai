@@ -28,7 +28,12 @@ const PARENT_SESSION_VARIABLES: [&str; 13] = [
 ];
 
 /// Agents have no use for the webhook URLs.
-const SECRET_VARIABLES: [&str; 2] = ["AUTOPILOT_TEAMS_WEBHOOK", "AUTOPILOT_SLACK_WEBHOOK"];
+const SECRET_VARIABLES: [&str; 4] = [
+    "AUTOPILOT_TEAMS_WEBHOOK",
+    "AUTOPILOT_SLACK_WEBHOOK",
+    "AUTOPILOT_NTFY_URL",
+    "AUTOPILOT_NTFY_TOKEN",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -80,12 +85,31 @@ pub struct Running {
     child: Box<dyn ChildWrapper>,
 }
 
-/// Starts the command with no input. Standard output and error go to the files.
+/// Where the standard output goes.
+pub enum Output<'a> {
+    File(&'a Path),
+    /// Read it with `Running::take_output`.
+    Pipe,
+}
+
+/// Starts the command with no input. Standard error goes to a file.
 pub fn spawn(
+    command: Command,
+    workdir: &Path,
+    environment: &[(&str, OsString)],
+    output: Output,
+    errors: &Path,
+) -> Result<Running> {
+    spawn_with_input(command, workdir, environment, None, output, errors)
+}
+
+/// `spawn`, with a file as the standard input.
+pub fn spawn_with_input(
     mut command: Command,
     workdir: &Path,
     environment: &[(&str, OsString)],
-    output: &Path,
+    input: Option<&Path>,
+    output: Output,
     errors: &Path,
 ) -> Result<Running> {
     let create = |path: &Path| {
@@ -93,13 +117,24 @@ pub fn spawn(
     };
     command
         .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(create(output)?)
+        .stdin(match input {
+            Some(path) => Stdio::from(
+                File::open(path).with_context(|| format!("cannot read {}", path.display()))?,
+            ),
+            None => Stdio::null(),
+        })
+        .stdout(match output {
+            Output::File(path) => Stdio::from(create(path)?),
+            Output::Pipe => Stdio::piped(),
+        })
         .stderr(create(errors)?);
     for name in PARENT_SESSION_VARIABLES.iter().chain(&SECRET_VARIABLES) {
         command.env_remove(name);
     }
     command.envs(environment.iter().map(|(key, value)| (key, value)));
+    // Some programs, p4 among them, take the working directory from this variable. A value that a shell
+    // left behind would point them at the wrong folder.
+    command.env("PWD", workdir);
 
     let name = command.get_program().to_string_lossy().into_owned();
     let mut wrapped = CommandWrap::from(command);
@@ -114,6 +149,10 @@ pub fn spawn(
 }
 
 impl Running {
+    pub fn take_output(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout().take()
+    }
+
     /// Waits for the end. `interrupted` runs on every poll; when it returns true the process tree is ended.
     pub fn wait(
         mut self,

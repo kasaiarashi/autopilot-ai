@@ -1,0 +1,505 @@
+//! The commands that show what is going on: status, job list, limits, logs and the live transcripts.
+
+use crate::say;
+use crate::store::{Delivery, Home, Job, JobDir, JobState, JobStatus, SharedLimits, Status, Task};
+use crate::ui::{self, BLUE, BOLD, CYAN, DIM, HEADING, MAGENTA, RED, YELLOW, paint};
+use crate::worker::transcript::clean;
+use anyhow::{Context, Result};
+use chrono::Local;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+const FOLLOW_PAUSE: Duration = Duration::from_millis(700);
+/// How much of a file `watch` reads to find the last lines.
+const TAIL_BYTES: u64 = 64 * 1024;
+const LIVE_LINES: usize = 4;
+const SUMMARY_LINES: usize = 12;
+
+/// The last lines of a text file, and its length.
+fn tail(path: &Path, lines: usize) -> (Vec<String>, u64) {
+    let read = || -> std::io::Result<(Vec<u8>, u64)> {
+        let mut file = File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes, length))
+    };
+    let Ok((bytes, length)) = read() else {
+        return (Vec::new(), 0);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    let last = all[all.len().saturating_sub(lines)..]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    (last, length)
+}
+
+fn session_file(dir: &JobDir, number: u32, extension: &str) -> PathBuf {
+    dir.logs_dir()
+        .join(format!("session-{number:04}.{extension}"))
+}
+
+/// The label of a job's state as shown to the user.
+fn shown_status(state: &JobState, running: bool) -> (String, anstyle::Style, &'static str) {
+    // A worker that was killed or lost to a restart cannot record its end.
+    if !running && matches!(state.status, JobStatus::Running | JobStatus::Waiting) {
+        return ("worker lost".to_string(), RED, "!");
+    }
+    let (icon, style) = ui::job_style(state.status);
+    (state.status.label().to_string(), style, icon)
+}
+
+fn counts(tasks: &[Task]) -> (usize, usize) {
+    let count = |status| tasks.iter().filter(|t| t.status == status).count();
+    (count(Status::Done), count(Status::Blocked))
+}
+
+pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
+    let job = dir.load_job()?;
+    let state = dir.load_state()?;
+    let tasks = dir.queue().tasks()?;
+    let running = dir.is_running();
+    let width = ui::width();
+    let (label, style, icon) = shown_status(&state, running);
+    let mut label = label.to_uppercase();
+    if running && dir.pause_file().exists() {
+        label.push_str(" (pause requested)");
+    }
+
+    say!();
+    say!(
+        "{} {}  {}",
+        paint(style, icon),
+        paint(BOLD, ui::clip(&job.title, width - 24)),
+        paint(style.bold(), label)
+    );
+    let field = |name: &str, value: String| say!("  {} {value}", paint(DIM, format!("{name:<9}")));
+    field("job", job.id.clone());
+    field("project", job.project().display().to_string());
+    field("data", dir.root().display().to_string());
+    field("temp", job.temp.display().to_string());
+    match job.perforce {
+        Delivery::Off => {}
+        Delivery::Changelist => field("perforce", "changelists stay pending".to_string()),
+        Delivery::Submit => field("perforce", "sessions submit".to_string()),
+    }
+    if let Some(tree) = &job.worktree {
+        field("branch", tree.branch.clone());
+        if tree.root.exists() {
+            field("worktree", tree.root.display().to_string());
+        }
+    }
+    let (done, blocked) = counts(&tasks);
+    let active = state
+        .running
+        .iter()
+        .filter(|r| running && !r.task.is_empty())
+        .count();
+    field(
+        "progress",
+        format!(
+            "{}  {done}/{} done · {active} running · {blocked} blocked",
+            ui::progress_bar(done, blocked, tasks.len(), 24),
+            tasks.len()
+        ),
+    );
+    // The worker saves its run time when something happens, so the time since then is added.
+    let since = chrono::NaiveDateTime::parse_from_str(&state.updated, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .filter(|_| running)
+        .map_or(0, |then| {
+            (Local::now().naive_local() - then).num_seconds().max(0) as u64
+        });
+    field(
+        "sessions",
+        format!(
+            "{} · run time {}",
+            state.sessions,
+            ui::duration(state.run_seconds + since)
+        ),
+    );
+    if running && state.status == JobStatus::Waiting {
+        field("waiting", paint(YELLOW, &state.current));
+    }
+
+    if running && !state.running.is_empty() {
+        say!("\n  {}", paint(HEADING, "NOW"));
+        for session in &state.running {
+            let who = match &session.model {
+                Some(model) => format!("{}/{model}", session.agent),
+                None => session.agent.clone(),
+            };
+            let lane = if session.lane.is_empty() {
+                String::new()
+            } else {
+                format!(" · lane {}", session.lane)
+            };
+            let elapsed = (Local::now().timestamp() - session.started).max(0) as u64;
+            say!(
+                "  {} {}  {}",
+                paint(BLUE, "▶"),
+                paint(BOLD, ui::clip(&session.label, width / 2)),
+                paint(DIM, format!("{who}{lane} · {}", ui::duration(elapsed)))
+            );
+            let note = std::fs::read_to_string(session_file(dir, session.number, "status.md"))
+                .unwrap_or_default();
+            if let Some(line) = note.lines().next() {
+                say!("      {}", paint(CYAN, ui::clip(&clean(line), width - 6)));
+            }
+            let (lines, _) = tail(&session_file(dir, session.number, "log"), LIVE_LINES);
+            for line in lines {
+                say!(
+                    "      {}",
+                    ui::transcript_line(&ui::clip(&clean(&line), width - 6))
+                );
+            }
+        }
+    }
+
+    say!("\n  {}", paint(HEADING, "TASKS"));
+    let title_width = width.saturating_sub(52).clamp(20, 60);
+    for task in &tasks {
+        let (icon, style) = ui::task_style(task.status);
+        let who = if !task.ran_by.is_empty() {
+            task.ran_by.clone()
+        } else {
+            match (&task.agent, &task.model) {
+                (Some(agent), Some(model)) => format!("{agent}/{model}"),
+                (Some(agent), None) => agent.clone(),
+                (None, Some(model)) => format!("(job)/{model}"),
+                (None, None) => "-".to_string(),
+            }
+        };
+        let lane = if task.lane.is_empty() {
+            "main"
+        } else {
+            &task.lane
+        };
+        let mut extra = Vec::new();
+        if let Some(number) = task.changelist {
+            extra.push(format!("CL {number}"));
+        }
+        if task.seconds > 0 {
+            extra.push(ui::duration(task.seconds));
+        }
+        if task.attempts > 0 {
+            extra.push(format!("{} failed", task.attempts));
+        }
+        if task.status == Status::Open && !task.depends_on.is_empty() {
+            extra.push(format!("after {}", task.depends_on.join(",")));
+        }
+        say!(
+            "  {} {} {}  {}  {}  {}",
+            paint(style, icon),
+            paint(BOLD, ui::column(&task.id, 4)),
+            ui::column(&task.title, title_width),
+            paint(CYAN, ui::column(&who, 16)),
+            paint(MAGENTA, ui::column(lane, 8)),
+            paint(DIM, extra.join(" · "))
+        );
+        if task.status == Status::Blocked {
+            say!("         {}", paint(RED, ui::clip(&task.result, width - 9)));
+        }
+    }
+
+    if !state.lanes.is_empty() {
+        say!("\n  {}", paint(HEADING, "LANE WORKTREES"));
+        for (lane, known) in &state.lanes {
+            let note = match &known.conflict_task {
+                Some(task) => paint(YELLOW, format!(" merge conflict, see {task}")),
+                None => String::new(),
+            };
+            say!(
+                "  {} {}{note}",
+                paint(MAGENTA, ui::column(lane, 8)),
+                paint(DIM, known.root.display())
+            );
+        }
+    }
+    limit_lines(home)?;
+    if !running && !state.summary.is_empty() {
+        say!("\n  {}", paint(HEADING, "SUMMARY"));
+        for line in state.summary.lines().take(SUMMARY_LINES) {
+            for part in wrap(line, width - 4) {
+                say!("  {}", clean(&part));
+            }
+        }
+    }
+    say!();
+    let hint = if running {
+        "autopilot watch · autopilot logs -f · autopilot pause · autopilot stop"
+    } else if state.status == JobStatus::Completed {
+        "autopilot watch --task <id> · autopilot task order \"...\""
+    } else {
+        "autopilot resume · autopilot logs"
+    };
+    say!("  {}", paint(DIM, hint));
+    Ok(())
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = lines.last_mut().expect("never empty");
+        if !last.is_empty() && last.chars().count() + word.chars().count() + 1 > width {
+            lines.push(word.to_string());
+        } else {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+    }
+    lines
+}
+
+fn limit_lines(home: &Home) -> Result<()> {
+    let limits = SharedLimits::new(home).active()?;
+    if limits.is_empty() {
+        return Ok(());
+    }
+    say!("\n  {}", paint(HEADING, "AGENT LIMITS"));
+    for (agent, limit) in limits {
+        say!(
+            "  {} {} until {}  {}",
+            paint(YELLOW, "!"),
+            paint(BOLD, ui::column(&agent, 8)),
+            limit.until.format("%d %b %H:%M"),
+            paint(DIM, ui::clip(&limit.reason, ui::width().saturating_sub(40)))
+        );
+    }
+    Ok(())
+}
+
+pub fn limits(home: &Home) -> Result<()> {
+    if SharedLimits::new(home).active()?.is_empty() {
+        say!("{}", ui::ok("No agent is at a usage limit."));
+    }
+    limit_lines(home)
+}
+
+pub fn list(home: &Home) -> Result<()> {
+    let jobs = home.list_jobs()?;
+    if jobs.is_empty() {
+        say!("No jobs. In an agent chat, run /autopilot <what you want done>.");
+        return Ok(());
+    }
+    let width = ui::width();
+    let id_width = jobs
+        .iter()
+        .map(|(_, job)| job.id.chars().count())
+        .max()
+        .unwrap_or(10)
+        .min(40);
+    say!(
+        "{}",
+        paint(
+            HEADING,
+            format!(
+                "  {}  {}  {}  PROJECT",
+                ui::column("JOB", id_width),
+                ui::column("STATUS", 11),
+                ui::column("TASKS", 7)
+            )
+        )
+    );
+    for (dir, job) in &jobs {
+        let state = dir.load_state()?;
+        let tasks = dir.queue().tasks()?;
+        let (label, style, icon) = shown_status(&state, dir.is_running());
+        let (done, _) = counts(&tasks);
+        say!(
+            "{} {}  {}  {}  {}",
+            paint(style, icon),
+            paint(BOLD, ui::column(&job.id, id_width)),
+            paint(style, ui::column(&label, 11)),
+            ui::column(&format!("{done}/{}", tasks.len()), 7),
+            paint(
+                DIM,
+                ui::clip(
+                    &job.project().display().to_string(),
+                    width.saturating_sub(id_width + 26)
+                )
+            )
+        );
+    }
+    limit_lines(home)
+}
+
+pub fn json(dir: &JobDir, job: &Job) -> Result<()> {
+    let value = serde_json::json!({
+        "job": job,
+        "state": dir.load_state()?,
+        "tasks": dir.queue().tasks()?,
+        "running": dir.is_running(),
+        "folder": dir.root(),
+    });
+    say!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+/// Shows the status again and again until the worker ends.
+pub fn watch_status(dir: &JobDir, home: &Home, seconds: u64) -> Result<()> {
+    loop {
+        let running = dir.is_running();
+        // Clears the screen and moves to its top. anstream drops this in a pipe.
+        anstream::print!("\u{1b}[2J\u{1b}[H");
+        status(dir, home)?;
+        if !running {
+            return Ok(());
+        }
+        say!(
+            "  {}",
+            paint(
+                DIM,
+                format!("refreshes every {seconds} s · Ctrl+C to leave")
+            )
+        );
+        thread::sleep(Duration::from_secs(seconds.max(1)));
+    }
+}
+
+/// Reads what was added to a file, whole lines only.
+struct Follower {
+    position: u64,
+}
+
+impl Follower {
+    fn read(&mut self, path: &Path) -> Vec<String> {
+        let Ok(mut file) = File::open(path) else {
+            return Vec::new();
+        };
+        let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // The file started over.
+        if length < self.position {
+            self.position = 0;
+        }
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(self.position)).is_err()
+            || file.read_to_end(&mut bytes).is_err()
+        {
+            return Vec::new();
+        }
+        // A line that is still being written waits for the next read.
+        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
+            return Vec::new();
+        };
+        self.position += end as u64 + 1;
+        String::from_utf8_lossy(&bytes[..end])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+pub fn logs(dir: &JobDir, lines: usize, follow: bool) -> Result<()> {
+    let path = dir.worker_log();
+    let (last, length) = tail(&path, lines);
+    for line in last {
+        say!("{}", ui::log_line(&clean(&line)));
+    }
+    if !follow {
+        return Ok(());
+    }
+    let mut follower = Follower { position: length };
+    loop {
+        thread::sleep(FOLLOW_PAUSE);
+        for line in follower.read(&path) {
+            say!("{}", ui::log_line(&clean(&line)));
+        }
+        std::io::stdout().flush()?;
+    }
+}
+
+/// Shows what the agents are doing: the transcripts of the running sessions, or of one task or session.
+pub fn watch(
+    dir: &JobDir,
+    task: Option<&str>,
+    session: Option<u32>,
+    lines: usize,
+    follow: bool,
+) -> Result<()> {
+    let chosen = match (session, task) {
+        (Some(number), _) => Some(number),
+        (None, Some(id)) => {
+            let task = dir.queue().get(id)?;
+            Some(
+                Some(task.session)
+                    .filter(|n| *n > 0)
+                    .with_context(|| format!("no session has worked on task {} yet", task.id))?,
+            )
+        }
+        (None, None) => None,
+    };
+    let mut followers: HashMap<u32, Follower> = HashMap::new();
+    let mut announced = false;
+    loop {
+        let state = dir.load_state()?;
+        let running = dir.is_running();
+        let targets: Vec<(u32, String)> = match chosen {
+            Some(number) => vec![(number, String::new())],
+            None if running => state
+                .running
+                .iter()
+                .map(|r| (r.number, r.task.clone()))
+                .collect(),
+            // Nothing runs: the last session tells what happened.
+            None => vec![(state.sessions, String::new())],
+        };
+        let several = targets.len() > 1;
+        for (number, task) in &targets {
+            let path = session_file(dir, *number, "log");
+            if !followers.contains_key(number) {
+                let (last, length) = tail(&path, lines);
+                if length == 0 {
+                    continue;
+                }
+                let label = state
+                    .running
+                    .iter()
+                    .find(|r| r.number == *number)
+                    .map(|r| format!(": {} ({})", r.label, r.agent))
+                    .unwrap_or_default();
+                say!(
+                    "{}",
+                    paint(HEADING, format!("── session {number}{label} ──"))
+                );
+                for line in last {
+                    say!("{}", ui::transcript_line(&clean(&line)));
+                }
+                followers.insert(*number, Follower { position: length });
+                continue;
+            }
+            let follower = followers.get_mut(number).expect("inserted above");
+            for line in follower.read(&path) {
+                let prefix = if several {
+                    let name = if task.is_empty() { "review" } else { task };
+                    paint(MAGENTA, format!("[{name}] "))
+                } else {
+                    String::new()
+                };
+                say!("{prefix}{}", ui::transcript_line(&clean(&line)));
+            }
+        }
+        std::io::stdout().flush()?;
+        let over = !running || chosen.is_some_and(|n| !state.running.iter().any(|r| r.number == n));
+        if !follow || over {
+            if followers.is_empty() {
+                say!("No transcript yet.");
+            }
+            return Ok(());
+        }
+        if targets.is_empty() && !announced {
+            say!("{}", paint(DIM, "No session runs right now. Waiting…"));
+        }
+        announced = targets.is_empty();
+        thread::sleep(FOLLOW_PAUSE);
+    }
+}

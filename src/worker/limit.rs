@@ -67,13 +67,15 @@ pub fn tail(path: &Path) -> String {
 
 /// The last limit message in the text. Call it only for a session that failed: a successful session may
 /// write about rate limits as part of its work.
-pub fn detect(text: &str, now: DateTime<Local>) -> Option<Limit> {
+pub fn detect(text: &str, now: DateTime<Local>, patterns: &[String]) -> Option<Limit> {
+    // A pattern that does not compile is refused when the worker starts.
+    let extra: Vec<Regex> = patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
     text.lines().rev().find_map(|line| {
         let line = line.trim();
         let short = || line.chars().take(MAX_LINE_CHARS).collect::<String>();
         if CREDIT.is_match(line) {
             Some(Limit::Credit { line: short() })
-        } else if RATE.is_match(line) {
+        } else if RATE.is_match(line) || extra.iter().any(|pattern| pattern.is_match(line)) {
             Some(Limit::Rate {
                 line: short(),
                 reset: reset_time(line, now),
@@ -168,7 +170,7 @@ mod tests {
     }
 
     fn reset(line: &str) -> Option<DateTime<Local>> {
-        match detect(line, now()) {
+        match detect(line, now(), &[]) {
             Some(Limit::Rate { reset, .. }) => reset,
             other => panic!("not a rate limit: {line} -> {other:?}"),
         }
@@ -205,10 +207,12 @@ mod tests {
     #[test]
     fn separates_credit_errors_and_ordinary_output() {
         assert!(matches!(
-            detect("Credit balance is too low", now()),
+            detect("Credit balance is too low", now(), &[]),
             Some(Limit::Credit { .. })
         ));
-        assert_eq!(detect("added a rate limiter to the API", now()), None);
-        assert_eq!(detect("", now()), None);
+        assert_eq!(detect("added a rate limiter to the API", now(), &[]), None);
+        let own = ["come back tomorrow".to_string()];
+        assert!(detect("please come back tomorrow", now(), &own).is_some());
+        assert_eq!(detect("", now(), &[]), None);
     }
 }

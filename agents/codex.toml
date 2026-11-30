@@ -2,7 +2,7 @@
 name = "codex"
 display = "OpenAI Codex CLI"
 commands = ["codex"]
-args = ["exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--add-dir", "{job_dir}", "{prompt}"]
+args = ["exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--add-dir", "{job_dir}", "--add-dir", "{temp_dir}", "{prompt}"]
 model_args = ["--model", "{model}"]
 skill_dir = ".agents/skills"
 invoke = "$autopilot"

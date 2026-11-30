@@ -1,17 +1,26 @@
-//! Everything autopilot keeps on disk. State lives in the autopilot home (`~/.autopilot` or
-//! `AUTOPILOT_HOME`), never inside the project that the agents edit.
+//! Everything autopilot keeps on disk. A project's jobs, scratch files and settings live in its own
+//! `.autopilot` folder. The autopilot home (`~/.autopilot` or `AUTOPILOT_HOME`) holds the user's
+//! settings and what all projects share: the list of jobs, usage limits, locks and git worktrees.
 
 mod config;
 mod job;
+mod limits;
+mod project;
 mod queue;
 
-pub use config::{Config, NotifyConfig, WorkerTiming};
-pub use job::{Hooks, Job, JobState, JobStatus, Limits, Role, Roles};
-pub use queue::{Kind, NewTask, Queue, Status, Task};
+pub use config::{CleanupConfig, Config, NotifyConfig, WorkerTiming};
+pub use job::{
+    Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, Role, Roles,
+    RunningSession, Worktree,
+};
+pub use limits::{AgentLimit, SharedLimits};
+pub use project::{DATA_FOLDER, Project};
+pub use queue::{Kind, NewTask, Queue, Status, Task, is_waiting, lane_name, ready};
 
 use anyhow::{Context, Result, bail};
 use fs4::FileExt;
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -46,10 +55,6 @@ impl Home {
         self.root.join("config.toml")
     }
 
-    pub fn jobs_dir(&self) -> PathBuf {
-        self.root.join("jobs")
-    }
-
     /// The lock that allows one running worker per working directory.
     pub fn directory_lock(&self, workdir: &Path) -> PathBuf {
         let key = normalized(workdir);
@@ -58,37 +63,102 @@ impl Home {
             .join(format!("{:016x}.lock", fnv1a(key.as_bytes())))
     }
 
-    pub fn job(&self, id: &str) -> JobDir {
-        JobDir {
-            id: id.to_string(),
-            root: self.jobs_dir().join(id),
-        }
+    /// The jobs that were created on this machine, with their folders. A worker runs only these: a job
+    /// folder that arrives with a cloned repository could carry any command, so it is never run.
+    fn registry(&self) -> Result<BTreeMap<String, PathBuf>> {
+        Ok(read_json(&self.root.join("registry.json"))?.unwrap_or_default())
     }
 
-    /// Opens an existing job. The id is checked so that it cannot name a path outside the jobs folder.
-    pub fn open_job(&self, id: &str) -> Result<JobDir> {
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            bail!("'{id}' is not a job id");
-        }
-        let dir = self.job(id);
-        if !dir.job_file().is_file() {
-            bail!("job '{id}' not found (see `autopilot job list`)");
-        }
-        Ok(dir)
+    fn change_registry<T>(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, PathBuf>) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = lock(&self.root.join("registry.lock"))?;
+        let mut registry = self.registry()?;
+        let value = change(&mut registry)?;
+        write_json(&self.root.join("registry.json"), &registry)?;
+        Ok(value)
     }
 
-    /// All jobs, oldest first. Folders that cannot be read are skipped.
-    pub fn list_jobs(&self) -> Result<Vec<(JobDir, Job)>> {
-        let mut jobs = Vec::new();
-        let Ok(entries) = fs::read_dir(self.jobs_dir()) else {
-            return Ok(jobs);
-        };
-        for entry in entries.flatten() {
-            let dir = self.job(&entry.file_name().to_string_lossy());
-            if let Ok(job) = dir.load_job() {
-                jobs.push((dir, job));
+    /// Makes the folder of a new job in the project and records it. The first free id of `base`,
+    /// `base-2`, … is used.
+    pub fn new_job(&self, project: &Project, base: &str) -> Result<JobDir> {
+        self.change_registry(|registry| {
+            for number in 1.. {
+                let id = if number == 1 {
+                    base.to_string()
+                } else {
+                    format!("{base}-{number}")
+                };
+                if registry.contains_key(&id) {
+                    continue;
+                }
+                let root = project.jobs_dir().join(&id);
+                fs::create_dir_all(project.jobs_dir())?;
+                match fs::create_dir(&root) {
+                    Ok(()) => {
+                        registry.insert(id.clone(), root.clone());
+                        return Ok(JobDir { id, root });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            unreachable!("the numbers do not run out")
+        })
+    }
+
+    /// Takes a job off the list. Its files are not touched.
+    pub fn forget_job(&self, id: &str) -> Result<()> {
+        self.change_registry(|registry| {
+            registry.remove(id);
+            Ok(())
+        })
+    }
+
+    /// Forgets jobs whose folder was deleted by hand. A project that is not there at all (a drive that
+    /// is not connected) keeps its entries. Returns the forgotten ids.
+    pub fn forget_deleted_jobs(&self, dry_run: bool) -> Result<Vec<String>> {
+        let gone: Vec<String> = self
+            .registry()?
+            .into_iter()
+            .filter(|(_, root)| {
+                let project = root.ancestors().nth(3);
+                !root.exists() && project.is_some_and(Path::is_dir)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if !dry_run {
+            for id in &gone {
+                self.forget_job(id)?;
             }
         }
+        Ok(gone)
+    }
+
+    /// Opens a job that was created on this machine.
+    pub fn open_job(&self, id: &str) -> Result<JobDir> {
+        let found = self
+            .registry()?
+            .remove(id)
+            .map(|root| JobDir {
+                id: id.to_string(),
+                root,
+            })
+            .filter(|dir| dir.job_file().is_file());
+        found.with_context(|| format!("job '{id}' not found (see `autopilot job list`)"))
+    }
+
+    /// All jobs of all projects, oldest first. Folders that cannot be read are skipped.
+    pub fn list_jobs(&self) -> Result<Vec<(JobDir, Job)>> {
+        let mut jobs: Vec<(JobDir, Job)> = self
+            .registry()?
+            .into_iter()
+            .filter_map(|(id, root)| {
+                let dir = JobDir { id, root };
+                dir.load_job().ok().map(|job| (dir, job))
+            })
+            .collect();
         jobs.sort_by(|a, b| (&a.1.created, &a.1.id).cmp(&(&b.1.created, &b.1.id)));
         Ok(jobs)
     }
@@ -102,6 +172,14 @@ pub struct JobDir {
 }
 
 impl JobDir {
+    /// A job folder that is not on the list. For tests.
+    pub fn at(id: &str, root: PathBuf) -> Self {
+        Self {
+            id: id.to_string(),
+            root,
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -271,7 +349,20 @@ pub fn now() -> String {
 
 /// One spelling for a directory, so that two paths to the same folder compare equal.
 pub fn normalized(path: &Path) -> String {
-    let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // A folder that does not exist yet must get the same spelling as later: the nearest folder that
+    // exists is resolved, and the rest is added to it.
+    let full = path
+        .ancestors()
+        .find_map(|base| {
+            let resolved = fs::canonicalize(base).ok()?;
+            let rest = path.strip_prefix(base).ok()?;
+            if rest.as_os_str().is_empty() {
+                Some(resolved)
+            } else {
+                Some(resolved.join(rest))
+            }
+        })
+        .unwrap_or_else(|| path.to_path_buf());
     let text = full.to_string_lossy().replace('\\', "/");
     let text = text.trim_end_matches('/');
     if cfg!(windows) {

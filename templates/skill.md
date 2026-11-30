@@ -15,11 +15,13 @@ When the user's request is only one of these, run the command from the project f
 
 | Request | Command |
 |---|---|
-| `status` | `autopilot status` |
+| `status` (`status all` for every project) | `autopilot status` (`autopilot status --all`) |
 | `stop` (ends the running session now) | `autopilot stop` |
 | `pause` (ends after the current session) | `autopilot pause` |
 | `resume` or `start` | `autopilot resume` |
 | `logs` | `autopilot logs -n 40` |
+| `watch` (what the agents do now) | `autopilot watch --no-follow -n 40` |
+| `limits` | `autopilot limits` |
 | `add <text>` (new work, done next) | `autopilot task order "<text>"` |
 
 An empty request: ask what the user wants done.
@@ -29,10 +31,12 @@ An empty request: ask what the user wants done.
 ### 1. Understand
 Look at the project far enough to write precise tasks: its instruction files, layout, build and test commands, and the code that the request touches. Run `autopilot status` to see whether a job already runs in this folder.
 
+**Perforce:** check whether the project is in a Perforce workspace (`p4 info`, a `.p4config` file, read-only files). Perforce jobs work in place. Ask the user whether sessions should `submit` each verified task (the default there) or only fill a `changelist` and leave it pending, and set `"perforce"` in the plan to their choice (`"off"` to keep Perforce out of it). Put the project's rules for changelist descriptions into `rules`. Give every task that changes files a `verify` command where one can exist: it is what stands between a session and a bad submit. Do not use lanes or `--worktree` for a Perforce job.
+
 Then ask the user about what you cannot find out yourself and what would change the work: the scope, what "done" means, anything that must not change, whether sessions may commit. Ask everything now. Nobody can answer questions once the worker runs.
 
 ### 2. Write the plan
-Write a JSON file in a temporary folder, not in the project. `autopilot schema` prints every field. The shape:
+Run `autopilot init` in the project folder. It creates `.autopilot/`, which git ignores: `config.toml` holds the project's settings, `jobs/` the jobs and their logs, and `temp/` the temporary files. Write the plan as a JSON file in `.autopilot/temp/`. `autopilot schema` prints every field. The shape:
 
 ```json
 {
@@ -57,7 +61,10 @@ Write a JSON file in a temporary folder, not in the project. `autopilot schema` 
 - One task is one session of real work. Order tasks so that each builds on the ones before it.
 - `verify` is optional and runs in the project folder with the platform shell (`cmd` on Windows, `sh` elsewhere). Run it once yourself to check that it works on this machine and that it fails before the work is done. Leave it out when no command can check the task. A top-level `verify` checks the whole job.
 - When the work is too unclear to split, give one task with `"kind": "plan"`: a session then investigates and writes the tasks.
-- Use `"roles"` for a different agent or model per phase (`plan`, `work`, `review`), and `"fallback"` for agents that take over at a usage limit. Add them only when the user wants them.
+- The sessions keep their temporary files in `.autopilot/temp/<job>/`. Set `"temp_dir"` only when the user wants another place.
+- **Agent and model per task:** give a task `"agent"` and `"model"` when the user says who does what ("task 1 with claude, task 2 with agy"). `"roles"` sets them per phase (`plan`, `work`, `review`). `autopilot doctor` shows the installed agents.
+- **Usage limits:** `"fallback"` lists agents that take over a task when its agent is at its limit. `"on_limit": "wait"` keeps each task with its own agent. Ask the user which other agents may be used: their sessions cost that account's usage.
+- **Parallel work:** tasks in the same `"lane"` run one after another in the same folder; different lanes run at the same time, each in its own git worktree, and are merged and removed when done. Use lanes only for work that touches different files, in a git repository, and join them with `"depends_on"` on a later task without a lane. A plan with lanes makes the whole job work in a git worktree on its own branch, not in place: tell the user that. Without lanes, the job works in place. Add `"hooks": {"worktree_setup": "..."}` when a fresh checkout needs dependencies installed.
 
 ### 3. Get approval
 Show the user the goal, the acceptance, the numbered tasks with their verify commands, and any hooks. Say clearly, before they approve:
@@ -65,6 +72,7 @@ Show the user the goal, the acceptance, the numbered tasks with their verify com
 - The worker runs agents **unattended with all tool permissions approved automatically**. They can run any command on this computer with the user's rights.
 - They edit the project folder **in place** (unless the job uses `--worktree`, which gives it a separate git worktree and branch and leaves uncommitted changes behind).
 - The sessions use the user's agent subscription or API credit.
+- For a Perforce job with `submit`: the agents **submit to the Perforce server on their own**, with the user's login, and a submit reaches everyone and cannot be taken back.
 
 **Wait for a clear yes.** Do not start without it. Change the plan if the user asks, and ask again.
 

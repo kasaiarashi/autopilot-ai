@@ -1,17 +1,22 @@
 //! The command line.
 
 mod create;
+mod view;
 
 use crate::agents;
+use crate::cleanup;
 use crate::integrate::{self, Outcome};
 use crate::notify::{Level, Note, Notifier};
+use crate::say;
 use crate::store::{
-    self, Config, Home, Job, JobDir, JobStatus, Kind, NewTask, Status, Task, normalized,
+    self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Project, SharedLimits,
+    Status, is_waiting, lane_name, normalized,
 };
+use crate::ui::{self, BOLD, CYAN, DIM, HEADING, paint};
 use crate::worker::{self, detach};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::Command as Program;
 use std::thread;
@@ -19,12 +24,18 @@ use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-const STATUS_TASKS: usize = 5;
+
+const STYLES: clap::builder::Styles = clap::builder::Styles::styled()
+    .header(HEADING)
+    .usage(HEADING)
+    .literal(BOLD)
+    .placeholder(CYAN);
 
 #[derive(Parser)]
 #[command(
     name = "autopilot",
     version,
+    styles = STYLES,
     about = "Runs AI coding agents unattended until a task is complete"
 )]
 struct Cli {
@@ -34,6 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create the .autopilot folder of a project, with its settings file
+    Init,
     /// Check the installed agents, the skill files and the settings
     Doctor,
     /// Show or change settings
@@ -50,16 +63,32 @@ enum Command {
     Start(JobArg),
     /// Run the worker of a job in this terminal
     Run(JobArg),
-    /// End the worker and its current session now
-    Stop(JobArg),
-    /// End the worker after its current session
-    Pause(JobArg),
+    /// End the worker and its current sessions now
+    Stop(ControlArgs),
+    /// End the worker after its current sessions
+    Pause(ControlArgs),
     /// Cancel a pause, or start a stopped job again
     Resume(JobArg),
     /// Show how far a job is
     Status(StatusArgs),
     /// Show the worker log
     Logs(LogArgs),
+    /// Show what the agents are doing, as it happens
+    Watch(WatchArgs),
+    /// Show or clear the usage limits of the agents
+    Limits {
+        #[command(subcommand)]
+        command: Option<LimitCommand>,
+    },
+    /// Delete old logs, left-over worktrees and old completed jobs
+    Clean {
+        /// Only say what would be deleted
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete every completed job now, whatever its age
+        #[arg(long)]
+        finished: bool,
+    },
     /// Read and change the task queue
     #[command(subcommand)]
     Task(TaskCommand),
@@ -76,6 +105,42 @@ struct JobArg {
 }
 
 #[derive(Args)]
+struct ControlArgs {
+    #[command(flatten)]
+    job: JobArg,
+    /// Every running worker
+    #[arg(long, conflicts_with = "job")]
+    all: bool,
+}
+
+#[derive(Args)]
+struct WatchArgs {
+    #[command(flatten)]
+    job: JobArg,
+    /// The last session of this task
+    #[arg(long)]
+    task: Option<String>,
+    /// This session number
+    #[arg(long, conflicts_with = "task")]
+    session: Option<u32>,
+    /// Lines to show before the new ones
+    #[arg(short = 'n', long, default_value_t = 30)]
+    lines: usize,
+    /// Print what is there and return
+    #[arg(long)]
+    no_follow: bool,
+}
+
+#[derive(Subcommand)]
+enum LimitCommand {
+    /// Forget a limit, for example after your quota came back early
+    Clear {
+        /// The agent. Default: all
+        agent: Option<String>,
+    },
+}
+
+#[derive(Args)]
 struct StatusArgs {
     #[command(flatten)]
     job: JobArg,
@@ -85,6 +150,9 @@ struct StatusArgs {
     /// Print JSON
     #[arg(long)]
     json: bool,
+    /// Refresh every few seconds until the worker ends
+    #[arg(short, long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "3")]
+    watch: Option<u64>,
 }
 
 #[derive(Args)]
@@ -103,14 +171,23 @@ struct LogArgs {
 enum ConfigCommand {
     /// Show the settings (webhook URLs are hidden)
     Show,
-    /// Change a setting: teams-webhook, slack-webhook, default-agent or heartbeat-minutes
+    /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
+    /// fallback-agents, perforce, temp-dir, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
         value: String,
+        /// Write the project's .autopilot/config.toml instead of your own
+        #[arg(long)]
+        project: bool,
     },
     /// Remove a setting
-    Unset { key: String },
+    Unset {
+        key: String,
+        /// The project's .autopilot/config.toml
+        #[arg(long)]
+        project: bool,
+    },
 }
 
 #[derive(Args)]
@@ -136,6 +213,13 @@ enum JobCommand {
     List,
     /// Print a job and its tasks as JSON
     Show(JobArg),
+    /// Delete a job and its worktrees. Its branch stays
+    Remove {
+        id: String,
+        /// Also delete worktrees with uncommitted changes
+        #[arg(long)]
+        force: bool,
+    },
     /// Used by a review session: the goal is met
     Complete {
         #[arg(long)]
@@ -163,6 +247,12 @@ enum TaskCommand {
         id: String,
         #[arg(long)]
         result: String,
+        /// The Perforce changelist that holds the work (jobs in Perforce)
+        #[arg(long, conflicts_with = "no_changes")]
+        changelist: Option<u32>,
+        /// The task changed no files (jobs in Perforce)
+        #[arg(long)]
+        no_changes: bool,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -171,6 +261,18 @@ enum TaskCommand {
         id: String,
         #[arg(long)]
         reason: String,
+        #[command(flatten)]
+        job: TaskJob,
+    },
+    /// Give a task to another agent or model
+    Set {
+        id: String,
+        /// The agent, or "-" for the job's
+        #[arg(long)]
+        agent: Option<String>,
+        /// The model, or "-" for the default
+        #[arg(long)]
+        model: Option<String>,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -209,6 +311,18 @@ struct AddArgs {
     /// Add a task that only runs this shell command
     #[arg(long)]
     command: Option<String>,
+    /// The agent for this task
+    #[arg(long)]
+    agent: Option<String>,
+    /// The model for this task
+    #[arg(long)]
+    model: Option<String>,
+    /// The lane. Lanes run at the same time (needs a job with a git worktree)
+    #[arg(long)]
+    lane: Option<String>,
+    /// Tasks that must be done first
+    #[arg(long, value_delimiter = ',')]
+    after: Vec<String>,
     #[command(flatten)]
     job: TaskJob,
 }
@@ -223,21 +337,56 @@ pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::resolve()?;
     match cli.command {
+        Command::Init => {
+            refuse_inside_session("set up a project")?;
+            let project = current_project(&home)?;
+            project.ensure(&home)?;
+            say!(
+                "{}",
+                ui::ok(format!("Ready: {}", project.folder().display()))
+            );
+            say!(
+                "  {} {}",
+                paint(DIM, "settings"),
+                project.config_file().display()
+            );
+            say!("  {} {}", paint(DIM, "temp"), project.temp_dir().display());
+            Ok(())
+        }
         Command::Doctor => doctor(&home),
         Command::Config(command) => config(&home, command),
         Command::Integrate(args) => integrate_command(&home, args),
         Command::Schema => {
-            println!("{}", create::EXAMPLE.trim_end());
+            say!("{}", create::EXAMPLE.trim_end());
             Ok(())
         }
         Command::Job(command) => job(&home, command),
         Command::Start(args) => start(&home, &resolve_job(&home, args.job)?),
         Command::Run(args) => run_foreground(&home, &resolve_job(&home, args.job)?),
-        Command::Stop(args) => stop(&resolve_job(&home, args.job)?),
-        Command::Pause(args) => pause(&resolve_job(&home, args.job)?),
+        Command::Stop(args) => control(&home, args, stop),
+        Command::Pause(args) => control(&home, args, pause),
         Command::Resume(args) => resume(&home, &resolve_job(&home, args.job)?),
         Command::Status(args) => status(&home, args),
-        Command::Logs(args) => logs(&resolve_job(&home, args.job.job)?, args.lines, args.follow),
+        Command::Logs(args) => {
+            view::logs(&resolve_job(&home, args.job.job)?, args.lines, args.follow)
+        }
+        Command::Watch(args) => view::watch(
+            &resolve_job(&home, args.job.job)?,
+            args.task.as_deref(),
+            args.session,
+            args.lines,
+            !args.no_follow,
+        ),
+        Command::Limits { command } => match command {
+            None => view::limits(&home),
+            Some(LimitCommand::Clear { agent }) => {
+                refuse_inside_session("clear limits")?;
+                SharedLimits::new(&home).clear(agent.as_deref())?;
+                say!("{}", ui::ok("Cleared."));
+                Ok(())
+            }
+        },
+        Command::Clean { dry_run, finished } => clean(&home, dry_run, finished),
         Command::Task(command) => task(&home, command),
         Command::Notify(NotifyCommand::Test) => notify_test(&home),
     }
@@ -249,15 +398,85 @@ fn resolve_job(home: &Home, id: Option<String>) -> Result<JobDir> {
         return home.open_job(&id);
     }
     let here = normalized(&std::env::current_dir()?);
-    home.list_jobs()?
+    let inside = |folder: &std::path::Path| {
+        let folder = normalized(folder);
+        here == folder || here.starts_with(&format!("{folder}/"))
+    };
+    let mut matching: Vec<JobDir> = home
+        .list_jobs()?
         .into_iter()
-        .rev()
-        .find(|(_, job)| {
-            let folder = normalized(&job.workdir);
-            here == folder || here.starts_with(&format!("{folder}/"))
-        })
+        .filter(|(_, job)| inside(job.project()) || inside(&job.workdir))
         .map(|(dir, _)| dir)
-        .context("no job for this folder (see `autopilot job list`, or name the job id)")
+        .collect();
+    // A running job is the one the user means; else the newest.
+    let running = matching.iter().rposition(JobDir::is_running);
+    match running {
+        Some(index) => Ok(matching.swap_remove(index)),
+        None => matching
+            .pop()
+            .context("no job for this folder (see `autopilot job list`, or name the job id)"),
+    }
+}
+
+/// Runs `stop` or `pause` on one job, or on every running one.
+fn control(home: &Home, args: ControlArgs, action: fn(&JobDir) -> Result<()>) -> Result<()> {
+    if !args.all {
+        return action(&resolve_job(home, args.job.job)?);
+    }
+    let running: Vec<JobDir> = home
+        .list_jobs()?
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .filter(JobDir::is_running)
+        .collect();
+    if running.is_empty() {
+        say!("No worker runs.");
+    }
+    for dir in running {
+        action(&dir)?;
+    }
+    Ok(())
+}
+
+fn clean(home: &Home, dry_run: bool, finished: bool) -> Result<()> {
+    refuse_inside_session("clean up")?;
+    let mut done = cleanup::sweep(home, dry_run)?;
+    if finished {
+        for (dir, _) in home.list_jobs()? {
+            if dir.load_state()?.status == JobStatus::Completed && !dir.is_running() {
+                if dry_run {
+                    done.push(format!("{}: the completed job", dir.id));
+                } else {
+                    match cleanup::remove_job(home, &dir, false) {
+                        Ok(lines) => done.extend(lines),
+                        Err(error) => say!("{}", ui::warn(format!("{}: {error:#}", dir.id))),
+                    }
+                }
+            }
+        }
+    }
+    if done.is_empty() {
+        say!("{}", ui::ok("Nothing to clean."));
+    }
+    let prefix = if dry_run { "would remove" } else { "removed" };
+    for line in done {
+        say!("{} {line}", paint(DIM, prefix));
+    }
+    Ok(())
+}
+
+/// The project of the current folder: the nearest folder up that has a `.autopilot`, else this one.
+fn current_project(home: &Home) -> Result<Project> {
+    let here = std::env::current_dir()?;
+    Ok(Project::find(home, &here).unwrap_or_else(|| Project::new(&here)))
+}
+
+fn current_config(home: &Home) -> Result<Config> {
+    Config::for_project(home, &current_project(home)?)
+}
+
+fn job_config(home: &Home, job: &Job) -> Result<Config> {
+    Config::for_project(home, &Project::new(job.project()))
 }
 
 fn refuse_inside_session(action: &str) -> Result<()> {
@@ -271,7 +490,7 @@ fn start(home: &Home, dir: &JobDir) -> Result<()> {
     refuse_inside_session("start a worker")?;
     let job = dir.load_job()?;
     if dir.is_running() {
-        println!("The worker of job {} already runs.", job.id);
+        say!("The worker of job {} already runs.", job.id);
         return Ok(());
     }
     check_ready(home, dir, &job)?;
@@ -282,7 +501,8 @@ fn start(home: &Home, dir: &JobDir) -> Result<()> {
     }
     let executable = std::env::current_exe()?;
     // The environment carries AUTOPILOT_HOME on Unix and Windows alike.
-    detach::start(&executable, &["run", &job.id], &job.workdir)?;
+    // From the project folder: a worker that sits in the job's worktree would keep Windows from removing it.
+    detach::start(&executable, &["run", &job.id], job.project())?;
     let began = Instant::now();
     loop {
         let state = dir.load_state()?;
@@ -291,10 +511,13 @@ fn start(home: &Home, dir: &JobDir) -> Result<()> {
             break;
         }
         if state.updated != before.updated && state.status != JobStatus::Running {
-            println!(
-                "The worker ended: {} — {}",
-                state.status.label(),
-                state.summary
+            say!(
+                "{}",
+                ui::warn(format!(
+                    "The worker ended: {} — {}",
+                    state.status.label(),
+                    state.summary
+                ))
             );
             return Ok(());
         }
@@ -307,23 +530,39 @@ fn start(home: &Home, dir: &JobDir) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    println!("Started the worker of job {} in the background.", job.id);
-    println!("Log: {}", dir.worker_log().display());
+    say!(
+        "{}",
+        ui::ok(format!(
+            "Started the worker of job {} in the background.",
+            paint(BOLD, &job.id)
+        ))
+    );
+    say!(
+        "  {}",
+        paint(
+            DIM,
+            "autopilot status · autopilot watch · autopilot logs -f"
+        )
+    );
+    say!("  {} {}", paint(DIM, "log"), dir.worker_log().display());
     Ok(())
 }
 
 // Problems that would end a background worker at once are reported to the caller instead.
 fn check_ready(home: &Home, dir: &JobDir, job: &Job) -> Result<()> {
-    let config = Config::load(home)?;
-    if !job.workdir.is_dir() {
-        bail!(
-            "the working directory {} does not exist",
-            job.workdir.display()
-        );
+    let config = job_config(home, job)?;
+    // A job worktree that was removed comes back from its branch, so the repository is what must exist.
+    let needed = job
+        .worktree
+        .as_ref()
+        .map_or(&job.workdir, |tree| &tree.repo);
+    if !needed.is_dir() {
+        bail!("the folder {} does not exist", needed.display());
     }
     let mut installed = false;
     let mut missing = Vec::new();
-    for name in worker::agents_of(job, &config) {
+    let tasks = dir.queue().tasks()?;
+    for name in worker::agents_of(job, &tasks, &config) {
         match agents::find(&config, &name)?.program() {
             Some(_) => installed = true,
             None => missing.push(name),
@@ -341,13 +580,7 @@ fn check_ready(home: &Home, dir: &JobDir, job: &Job) -> Result<()> {
             job.workdir.display()
         );
     }
-    if dir.load_state()?.status == JobStatus::Completed
-        && !dir
-            .queue()
-            .tasks()?
-            .iter()
-            .any(|t| matches!(t.status, Status::Open | Status::Active))
-    {
+    if dir.load_state()?.status == JobStatus::Completed && !tasks.iter().any(is_waiting) {
         bail!(
             "job {} is complete (add a task to give it more work)",
             job.id
@@ -389,30 +622,42 @@ fn run_foreground(home: &Home, dir: &JobDir) -> Result<()> {
 fn stop(dir: &JobDir) -> Result<()> {
     refuse_inside_session("stop a worker")?;
     if !dir.is_running() {
-        println!("No worker runs for job {}.", dir.id);
+        say!("No worker runs for job {}.", dir.id);
         return Ok(());
     }
     store::write_atomic(&dir.stop_file(), "stop\n")?;
     let began = Instant::now();
     while dir.is_running() {
         if began.elapsed() > STOP_TIMEOUT {
-            println!("Stop requested. The worker is still ending; check `autopilot status`.");
+            say!(
+                "{}",
+                ui::warn("Stop requested. The worker is still ending; check `autopilot status`.")
+            );
             return Ok(());
         }
         thread::sleep(Duration::from_millis(200));
     }
-    println!("Stopped the worker of job {}.", dir.id);
+    say!(
+        "{}",
+        ui::ok(format!("Stopped the worker of job {}.", dir.id))
+    );
     Ok(())
 }
 
 fn pause(dir: &JobDir) -> Result<()> {
     refuse_inside_session("pause a worker")?;
     if !dir.is_running() {
-        println!("No worker runs for job {}.", dir.id);
+        say!("No worker runs for job {}.", dir.id);
         return Ok(());
     }
     store::write_atomic(&dir.pause_file(), "pause\n")?;
-    println!("The worker pauses after its current session.");
+    say!(
+        "{}",
+        ui::ok(format!(
+            "The worker of job {} pauses after its running sessions.",
+            dir.id
+        ))
+    );
     Ok(())
 }
 
@@ -421,9 +666,9 @@ fn resume(home: &Home, dir: &JobDir) -> Result<()> {
     if dir.is_running() {
         if dir.pause_file().exists() {
             std::fs::remove_file(dir.pause_file())?;
-            println!("Cancelled the pause.");
+            say!("{}", ui::ok("Cancelled the pause."));
         } else {
-            println!("The worker already runs.");
+            say!("The worker already runs.");
         }
         return Ok(());
     }
@@ -432,111 +677,20 @@ fn resume(home: &Home, dir: &JobDir) -> Result<()> {
 
 fn status(home: &Home, args: StatusArgs) -> Result<()> {
     if args.all {
-        return list_jobs(home);
+        return view::list(home);
     }
-    let dir = resolve_job(home, args.job.job)?;
-    let job = dir.load_job()?;
-    let state = dir.load_state()?;
-    let tasks = dir.queue().tasks()?;
-    let running = dir.is_running();
+    let dir = match resolve_job(home, args.job.job.clone()) {
+        Ok(dir) => dir,
+        // Outside a project, the useful answer is every job.
+        Err(_) if args.job.job.is_none() => return view::list(home),
+        Err(error) => return Err(error),
+    };
     if args.json {
-        let value = serde_json::json!({
-            "job": job, "state": state, "tasks": tasks, "running": running,
-        });
-        println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(());
+        return view::json(&dir, &dir.load_job()?);
     }
-    println!("Job {} — {}", job.id, job.title);
-    println!("Folder: {}", job.workdir.display());
-    let mut label = state.status.label().to_string();
-    // A worker that was killed or lost to a restart cannot record its end.
-    if !running && matches!(state.status, JobStatus::Running | JobStatus::Waiting) {
-        label = "not running (the worker ended unexpectedly; `autopilot resume` continues)".into();
-    }
-    if running && dir.pause_file().exists() {
-        label.push_str(", pause requested");
-    }
-    println!("Status: {label}");
-    if running && !state.current.is_empty() {
-        println!("Current: {}", state.current);
-        if let Ok(text) = std::fs::read_to_string(dir.status_file()) {
-            println!("{}", text.lines().next().unwrap_or_default());
-        }
-    }
-    if !running && !state.summary.is_empty() {
-        println!("Summary: {}", state.summary);
-    }
-    let count = |status| tasks.iter().filter(|t| t.status == status).count();
-    println!(
-        "Tasks: {} done, {} active, {} open, {} blocked. Sessions: {}.",
-        count(Status::Done),
-        count(Status::Active),
-        count(Status::Open),
-        count(Status::Blocked),
-        state.sessions
-    );
-    let done: Vec<&Task> = tasks.iter().filter(|t| t.status == Status::Done).collect();
-    for task in done.iter().skip(done.len().saturating_sub(STATUS_TASKS)) {
-        println!("  done     {} {}", task.id, task.title);
-    }
-    for task in tasks.iter().filter(|t| t.status == Status::Active) {
-        println!("  active   {} {}", task.id, task.title);
-    }
-    for task in tasks
-        .iter()
-        .filter(|t| t.status == Status::Open)
-        .take(STATUS_TASKS)
-    {
-        println!("  next     {} {}", task.id, task.title);
-    }
-    for task in tasks.iter().filter(|t| t.status == Status::Blocked) {
-        let reason: String = task.result.chars().take(300).collect();
-        println!("  BLOCKED  {} {} — {reason}", task.id, task.title);
-    }
-    println!("Log: {}", dir.worker_log().display());
-    Ok(())
-}
-
-fn list_jobs(home: &Home) -> Result<()> {
-    let jobs = home.list_jobs()?;
-    if jobs.is_empty() {
-        println!("No jobs.");
-    }
-    for (dir, job) in jobs {
-        let state = dir.load_state()?;
-        let running = if dir.is_running() { "*" } else { " " };
-        println!(
-            "{running} {}  {:<11}  {}  ({})",
-            job.id,
-            state.status.label(),
-            job.title,
-            job.workdir.display()
-        );
-    }
-    Ok(())
-}
-
-fn logs(dir: &JobDir, lines: usize, follow: bool) -> Result<()> {
-    let path = dir.worker_log();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let all: Vec<&str> = text.lines().collect();
-    for line in &all[all.len().saturating_sub(lines)..] {
-        println!("{line}");
-    }
-    if !follow {
-        return Ok(());
-    }
-    let mut position = text.len() as u64;
-    loop {
-        thread::sleep(Duration::from_secs(1));
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        file.seek(SeekFrom::Start(position))?;
-        let mut added = String::new();
-        position += file.read_to_string(&mut added)? as u64;
-        print!("{added}");
-        std::io::stdout().flush()?;
+    match args.watch {
+        Some(seconds) => view::watch_status(&dir, home, seconds),
+        None => view::status(&dir, home),
     }
 }
 
@@ -549,21 +703,21 @@ fn job(home: &Home, command: JobCommand) -> Result<()> {
             if launch {
                 start(home, &dir)?;
             } else {
-                println!("Start it with: autopilot start {}", dir.id);
+                say!("Start it with: autopilot start {}", dir.id);
             }
             Ok(())
         }
-        JobCommand::List => list_jobs(home),
+        JobCommand::List => view::list(home),
+        JobCommand::Remove { id, force } => {
+            refuse_inside_session("remove a job")?;
+            for line in cleanup::remove_job(home, &home.open_job(&id)?, force)? {
+                say!("{}", ui::ok(line));
+            }
+            Ok(())
+        }
         JobCommand::Show(args) => {
             let dir = resolve_job(home, args.job)?;
-            let value = serde_json::json!({
-                "job": dir.load_job()?,
-                "state": dir.load_state()?,
-                "tasks": dir.queue().tasks()?,
-                "folder": dir.root(),
-            });
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            Ok(())
+            view::json(&dir, &dir.load_job()?)
         }
         JobCommand::Complete { summary, job } => {
             let dir = resolve_job(home, job)?;
@@ -571,39 +725,78 @@ fn job(home: &Home, command: JobCommand) -> Result<()> {
                 bail!("a summary is needed");
             }
             store::write_atomic(&dir.completion_file(), &summary)?;
-            println!("Recorded. The worker checks the job when this session ends.");
+            say!("Recorded. The worker checks the job when this session ends.");
             Ok(())
         }
     }
 }
 
+/// A session reports on its own task only: other sessions can run beside it.
+fn own_task_only(id: &str) -> Result<()> {
+    if std::env::var_os("AUTOPILOT_SESSION").is_some() {
+        let own = std::env::var("AUTOPILOT_TASK").unwrap_or_default();
+        if !id.eq_ignore_ascii_case(&own) {
+            bail!("this session can only report its own task '{own}', not '{id}'");
+        }
+    }
+    Ok(())
+}
+
 fn task(home: &Home, command: TaskCommand) -> Result<()> {
-    let queue = |job: TaskJob| -> Result<store::Queue> { Ok(resolve_job(home, job.job)?.queue()) };
+    let open = |job: TaskJob| -> Result<(JobDir, store::Queue)> {
+        let dir = resolve_job(home, job.job)?;
+        let queue = dir.queue();
+        Ok((dir, queue))
+    };
     match command {
         TaskCommand::List(job) => {
-            for task in queue(job)?.tasks()? {
+            for task in open(job)?.1.tasks()? {
+                let (icon, style) = ui::task_style(task.status);
                 let status = format!("{:?}", task.status).to_lowercase();
-                println!("{:<6} {status:<8} {}", task.id, task.title);
+                say!(
+                    "{} {} {} {}",
+                    paint(style, icon),
+                    paint(BOLD, ui::column(&task.id, 6)),
+                    paint(style, ui::column(&status, 8)),
+                    task.title
+                );
             }
         }
         TaskCommand::Add(args) => {
+            let (dir, queue) = open(args.job)?;
             let kind = match (&args.command, args.plan) {
                 (Some(_), _) => Kind::Command,
                 (None, true) => Kind::Plan,
                 (None, false) => Kind::Work,
             };
-            let task = queue(args.job)?.add(NewTask {
+            // A task that a session adds stays in the session's lane unless it says otherwise.
+            let lane = args
+                .lane
+                .or_else(|| std::env::var("AUTOPILOT_LANE").ok())
+                .unwrap_or_default();
+            if !lane_name(&lane)?.is_empty() && dir.load_job()?.worktree.is_none() {
+                bail!("lanes need a job with a git worktree (this job works in place)");
+            }
+            if let Some(agent) = &args.agent {
+                agents::find(&job_config(home, &dir.load_job()?)?, agent)?;
+            }
+            let task = queue.add(NewTask {
                 title: args.title,
                 kind,
                 details: args.details,
                 acceptance: args.acceptance,
                 verify: args.verify,
                 command: args.command,
+                agent: args.agent,
+                model: args.model,
+                lane,
+                depends_on: args.after,
                 ..Default::default()
             })?;
-            println!("Added task {}.", task.id);
+            say!("{}", ui::ok(format!("Added task {}.", task.id)));
         }
         TaskCommand::Order { text, job } => {
+            refuse_inside_session("give orders")?;
             let title: String = text
                 .lines()
                 .next()
@@ -611,50 +804,132 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 .chars()
                 .take(100)
                 .collect();
-            let task = queue(job)?.add(NewTask {
+            let task = open(job)?.1.add(NewTask {
                 title,
                 details: text,
                 priority: true,
                 ..Default::default()
             })?;
-            println!("Added order {}. It runs after the current task.", task.id);
+            say!(
+                "{}",
+                ui::ok(format!(
+                    "Added order {}. It runs after the current task of the main lane.",
+                    task.id
+                ))
+            );
         }
-        TaskCommand::Done { id, result, job } => {
-            queue(job)?.finish(&id, Status::Done, &result)?;
-            println!("Task {id} is reported done.");
+        TaskCommand::Done {
+            id,
+            result,
+            changelist,
+            no_changes,
+            job,
+        } => {
+            own_task_only(&id)?;
+            let (dir, queue) = open(job)?;
+            if std::env::var_os("AUTOPILOT_SESSION").is_some()
+                && dir.load_job()?.perforce != Delivery::Off
+                && queue.get(&id)?.kind == Kind::Work
+                && changelist.is_none()
+                && !no_changes
+            {
+                bail!(
+                    "this job is in Perforce: report with --changelist <number>, or --no-changes if no file changed"
+                );
+            }
+            queue.update(&id, |task| {
+                task.changelist = changelist;
+                Ok(())
+            })?;
+            queue.finish(&id, Status::Done, &result)?;
+            say!("{}", ui::ok(format!("Task {id} is reported done.")));
         }
         TaskCommand::Block { id, reason, job } => {
-            queue(job)?.finish(&id, Status::Blocked, &reason)?;
-            println!("Task {id} is blocked.");
+            own_task_only(&id)?;
+            open(job)?.1.finish(&id, Status::Blocked, &reason)?;
+            say!("{}", ui::warn(format!("Task {id} is blocked.")));
+        }
+        TaskCommand::Set {
+            id,
+            agent,
+            model,
+            job,
+        } => {
+            refuse_inside_session("reassign tasks")?;
+            if agent.is_none() && model.is_none() {
+                bail!("give --agent or --model");
+            }
+            let (dir, queue) = open(job)?;
+            if let Some(agent) = agent.as_deref().filter(|a| *a != "-") {
+                agents::find(&job_config(home, &dir.load_job()?)?, agent)?;
+            }
+            let value = |text: String| Some(text).filter(|t| t != "-");
+            queue.update(&id, |task| {
+                if let Some(agent) = agent {
+                    task.agent = value(agent);
+                    task.ran_by.clear();
+                }
+                if let Some(model) = model {
+                    task.model = value(model);
+                    task.ran_by.clear();
+                }
+                Ok(())
+            })?;
+            say!(
+                "{}",
+                ui::ok(format!(
+                    "Changed task {id}. It counts from its next session."
+                ))
+            );
         }
         TaskCommand::Reopen { id, note, job } => {
-            queue(job)?.reopen(&id, &note)?;
-            println!("Task {id} is open again.");
+            refuse_inside_session("reopen tasks")?;
+            open(job)?.1.reopen(&id, &note)?;
+            say!("{}", ui::ok(format!("Task {id} is open again.")));
         }
     }
     Ok(())
 }
 
 fn config(home: &Home, command: ConfigCommand) -> Result<()> {
-    let mut config = Config::load(home)?;
-    match command {
+    let (key, value, in_project) = match command {
         ConfigCommand::Show => {
+            let project = current_project(home)?;
+            let mut config = Config::for_project(home, &project)?;
             for url in [
                 &mut config.notify.teams_webhook,
                 &mut config.notify.slack_webhook,
+                &mut config.notify.ntfy_url,
+                &mut config.notify.ntfy_token,
             ] {
                 if url.is_some() {
                     *url = Some("(set, hidden)".into());
                 }
             }
-            println!("# {}", home.config_file().display());
-            print!("{}", toml::to_string_pretty(&config)?);
+            say!(
+                "{}",
+                paint(DIM, format!("# {}", home.config_file().display()))
+            );
+            if project.config_file().is_file() && !project.is_home(home) {
+                let over = format!("# with {} over it", project.config_file().display());
+                say!("{}", paint(DIM, over));
+            }
+            for line in toml::to_string_pretty(&config)?.lines() {
+                match line.split_once(" = ") {
+                    Some((key, value)) => say!("{} = {value}", paint(CYAN, key)),
+                    None => say!("{}", paint(HEADING, line)),
+                }
+            }
             return Ok(());
         }
-        ConfigCommand::Set { key, value } => {
+        ConfigCommand::Set {
+            key,
+            value,
+            project,
+        } => {
             refuse_inside_session("change the settings")?;
             let value = if value == "-" {
-                eprintln!("Paste the value and press Enter:");
+                anstream::eprintln!("Paste the value and press Enter:");
                 let mut line = String::new();
                 std::io::stdin().lock().read_line(&mut line)?;
                 line.trim().to_string()
@@ -664,15 +939,31 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
             if value.is_empty() {
                 bail!("the value is empty");
             }
-            set_value(&mut config, &key, Some(value))?;
+            (key, Some(value), project)
         }
-        ConfigCommand::Unset { key } => {
+        ConfigCommand::Unset { key, project } => {
             refuse_inside_session("change the settings")?;
-            set_value(&mut config, &key, None)?;
+            (key, None, project)
         }
-    }
-    config.save(home)?;
-    println!("Saved {}.", home.config_file().display());
+    };
+    let path = if in_project {
+        let project = current_project(home)?;
+        if project.is_home(home) {
+            bail!("this folder has no project settings of its own");
+        }
+        project.ensure(home)?;
+        // Checks the value as for your own file, then writes only this key.
+        let mut checked = Config::for_project(home, &project)?;
+        set_value(&mut checked, &key, value.clone())?;
+        project.write_setting(&key, value.is_some().then_some(&checked))?;
+        project.config_file()
+    } else {
+        let mut config = Config::load(home)?;
+        set_value(&mut config, &key, value)?;
+        config.save(home)?;
+        home.config_file()
+    };
+    say!("{}", ui::ok(format!("Saved {}.", path.display())));
     Ok(())
 }
 
@@ -687,6 +978,62 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
     match key {
         "teams-webhook" => config.notify.teams_webhook = webhook(value)?,
         "slack-webhook" => config.notify.slack_webhook = webhook(value)?,
+        // A self-hosted ntfy server can be plain http on a private network.
+        "ntfy-url" => {
+            if value.as_deref().is_some_and(|v| {
+                let rest = v
+                    .strip_prefix("https://")
+                    .or_else(|| v.strip_prefix("http://"));
+                !rest.is_some_and(|r| r.trim_end_matches('/').contains('/'))
+            }) {
+                bail!("give the topic URL, such as https://ntfy.sh/your-topic");
+            }
+            config.notify.ntfy_url = value;
+        }
+        "ntfy-token" => config.notify.ntfy_token = value,
+        "temp-dir" => config.temp_dir = value,
+        "perforce" => {
+            config.perforce = match value.as_deref() {
+                None => None,
+                Some("off") => Some(Delivery::Off),
+                Some("changelist") => Some(Delivery::Changelist),
+                Some("submit") => Some(Delivery::Submit),
+                Some(_) => bail!("perforce is off, changelist or submit"),
+            }
+        }
+        "worktree-dir" => config.worktree_dir = value,
+        "fallback-agents" => {
+            let names: Vec<String> = value
+                .unwrap_or_default()
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            for name in &names {
+                agents::find(config, name)?;
+            }
+            config.fallback_agents = names;
+        }
+        "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" => {
+            let defaults = store::CleanupConfig::default();
+            let number: Option<u64> = match value {
+                Some(value) => Some(
+                    value
+                        .parse()
+                        .context("give a whole number (0 turns it off)")?,
+                ),
+                None => None,
+            };
+            let rules = &mut config.cleanup;
+            match key {
+                "keep-sessions" => {
+                    rules.keep_sessions = number.map_or(defaults.keep_sessions, |n| n as usize)
+                }
+                "log-days" => rules.log_days = number.unwrap_or(defaults.log_days),
+                "job-days" => rules.job_days = number.unwrap_or(defaults.job_days),
+                _ => rules.max_transcript_mb = number.unwrap_or(defaults.max_transcript_mb),
+            }
+        }
         "default-agent" => {
             if let Some(name) = &value {
                 agents::find(config, name)?;
@@ -699,9 +1046,7 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
                 None => store::NotifyConfig::default().heartbeat_minutes,
             }
         }
-        _ => bail!(
-            "unknown setting '{key}' (teams-webhook, slack-webhook, default-agent, heartbeat-minutes)"
-        ),
+        _ => bail!("unknown setting '{key}' (see `autopilot config set --help`)"),
     }
     Ok(())
 }
@@ -726,7 +1071,7 @@ fn integrate_command(home: &Home, args: IntegrateArgs) -> Result<()> {
             .collect()
     };
     if selected.is_empty() {
-        println!("No agent CLI found. Name one, for example: autopilot integrate claude");
+        say!("No agent CLI found. Name one, for example: autopilot integrate claude");
     }
     let mut failures = 0;
     for agent in selected {
@@ -736,22 +1081,31 @@ fn integrate_command(home: &Home, args: IntegrateArgs) -> Result<()> {
             integrate::install(&agent, &user_home, &program, args.force)
         };
         match outcome {
-            Ok(Outcome::Written(path)) => println!(
-                "{}: installed {}  (run it with {}; restart open sessions){}",
-                agent.name,
-                path.display(),
-                agent.invoke,
-                if agent.tested { "" } else { "  [experimental]" }
+            Ok(Outcome::Written(path)) => say!(
+                "{}",
+                ui::ok(format!(
+                    "{}: installed {}  {}{}",
+                    paint(BOLD, &agent.name),
+                    path.display(),
+                    paint(
+                        DIM,
+                        format!("(run it with {}; restart open sessions)", agent.invoke)
+                    ),
+                    if agent.tested { "" } else { "  [experimental]" }
+                ))
             ),
-            Ok(Outcome::Removed(path)) => println!("{}: removed {}", agent.name, path.display()),
+            Ok(Outcome::Removed(path)) => say!(
+                "{}",
+                ui::ok(format!("{}: removed {}", agent.name, path.display()))
+            ),
             Ok(Outcome::NotInstalled) => {
                 if named {
-                    println!("{}: nothing to remove", agent.name);
+                    say!("{}: nothing to remove", agent.name);
                 }
             }
             Err(error) => {
                 failures += 1;
-                eprintln!("{}: {error:#}", agent.name);
+                anstream::eprintln!("{}", ui::fail(format!("{}: {error:#}", agent.name)));
             }
         }
     }
@@ -762,15 +1116,30 @@ fn integrate_command(home: &Home, args: IntegrateArgs) -> Result<()> {
 }
 
 fn doctor(home: &Home) -> Result<()> {
-    println!("autopilot {}", env!("CARGO_PKG_VERSION"));
-    println!("Home: {}", home.root().display());
-    let config = Config::load(home)?;
+    say!("{} {}", paint(BOLD, "autopilot"), env!("CARGO_PKG_VERSION"));
+    say!("{} {}", paint(DIM, "home"), home.root().display());
+    let project = current_project(home)?;
+    if project.data().is_dir() && !project.is_home(home) {
+        say!("{} {}", paint(DIM, "project"), project.data().display());
+    }
+    let config = current_config(home)?;
     let user_home = store::user_home()?;
-    println!("\nAgents:");
+    let limits = SharedLimits::new(home).active()?;
+    say!("\n{}", paint(HEADING, "AGENTS"));
     for agent in agents::all(&config)?.into_values() {
-        let note = if agent.tested { "" } else { " [experimental]" };
+        let note = if agent.tested {
+            String::new()
+        } else {
+            paint(DIM, " [experimental]")
+        };
+        let name = ui::column(&agent.name, 9);
         let Some(program) = agent.program() else {
-            println!("  - {}: not found{note}", agent.name);
+            say!(
+                "  {} {} {}{note}",
+                paint(DIM, "-"),
+                name,
+                paint(DIM, "not found")
+            );
             continue;
         };
         let version = Program::new(&program)
@@ -784,35 +1153,63 @@ fn doctor(home: &Home) -> Result<()> {
                     .lines()
                     .next()
                     .map(str::to_string)
-            })
-            .unwrap_or_else(|| "--version failed".into());
-        let skill = match integrate::skill_file(&agent, &user_home) {
-            Some(path) if path.exists() => "skill installed",
-            Some(_) => "skill not installed",
-            None => "no skill folder",
+            });
+        let mark = match &version {
+            Some(_) => paint(ui::GREEN, "✓"),
+            None => paint(ui::YELLOW, "!"),
         };
-        println!(
-            "  + {}: {version} ({}), {skill}{note}",
-            agent.name,
-            program.display()
+        let skill = match integrate::skill_file(&agent, &user_home) {
+            Some(path) if path.exists() => paint(ui::GREEN, "skill installed"),
+            Some(_) => paint(ui::YELLOW, "skill not installed"),
+            None => paint(DIM, "no skill folder"),
+        };
+        let limited = match limits.get(&agent.name) {
+            Some(limit) => paint(
+                ui::YELLOW,
+                format!(" · at its limit until {}", limit.until.format("%H:%M")),
+            ),
+            None => String::new(),
+        };
+        say!(
+            "  {mark} {} {}  {skill}{limited}{note}",
+            paint(BOLD, name),
+            ui::column(version.as_deref().unwrap_or("--version failed"), 24)
+        );
+        say!("      {}", paint(DIM, program.display()));
+    }
+    say!("\n{}", paint(HEADING, "SETTINGS"));
+    let channels = Notifier::from_config(&config).channels();
+    if channels.is_empty() {
+        say!(
+            "  {}",
+            ui::warn(
+                "notes are off (`autopilot config set teams-webhook -`, `slack-webhook -` or `ntfy-url -`)"
+            )
+        );
+    } else {
+        say!(
+            "  {}",
+            ui::ok(format!(
+                "notes go to {} (test with `autopilot notify test`)",
+                channels.join(", ")
+            ))
         );
     }
-    let notifier_set = Notifier::from_config(&config).is_configured();
-    println!(
-        "\nTeams/Slack notes: {}",
-        if notifier_set {
-            "configured (test with `autopilot notify test`)"
-        } else {
-            "off (`autopilot config set teams-webhook -` or `slack-webhook -`)"
-        }
-    );
+    let fallback = if config.fallback_agents.is_empty() {
+        "none: at a usage limit, work waits unless the job names a fallback".to_string()
+    } else {
+        config.fallback_agents.join(", ")
+    };
+    say!("  {} {fallback}", paint(DIM, "fallback agents:"));
     Ok(())
 }
 
 fn notify_test(home: &Home) -> Result<()> {
-    let notifier = Notifier::from_config(&Config::load(home)?);
+    let notifier = Notifier::from_config(&current_config(home)?);
     if !notifier.is_configured() {
-        bail!("no webhook is set (`autopilot config set teams-webhook -` or `slack-webhook -`)");
+        bail!(
+            "no channel is set (`autopilot config set teams-webhook -`, `slack-webhook -` or `ntfy-url -`)"
+        );
     }
     let results = notifier.send(&Note {
         level: Level::Info,
@@ -822,10 +1219,10 @@ fn notify_test(home: &Home) -> Result<()> {
     let mut failed = false;
     for (channel, result) in results {
         match result {
-            Ok(()) => println!("{}: accepted", channel.name()),
+            Ok(()) => say!("{}", ui::ok(format!("{}: accepted", channel.name()))),
             Err(error) => {
                 failed = true;
-                println!("{}: {error}", channel.name());
+                say!("{}", ui::fail(format!("{}: {error}", channel.name())));
             }
         }
     }

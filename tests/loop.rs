@@ -128,6 +128,10 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "a_killed_worker_leaves_no_unchecked_task_done",
+            a_killed_worker_leaves_no_unchecked_task_done,
+        ),
+        (
             "a_failing_before_session_hook_starts_no_agent",
             a_failing_before_session_hook_starts_no_agent,
         ),
@@ -1601,6 +1605,47 @@ fn a_before_session_hook_that_recovers_costs_nothing() {
     assert_eq!(job.load_state().unwrap().sessions, 2);
     assert_eq!(tasks(&job)[0].attempts, 0);
     assert_eq!(hook_notes(&job), 1);
+}
+
+/// A report is a claim. A worker that dies before it checked the claim must check it again.
+fn a_killed_worker_leaves_no_unchecked_task_done() {
+    let rig = Rig::new();
+    // Slow until the test says otherwise.
+    let verify = if cfg!(windows) {
+        r"if exist ..\quick (exit 0) else (ping -n 20 127.0.0.1 >nul)"
+    } else {
+        "test -f ../quick || sleep 20"
+    };
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "verify": verify }] }));
+    rig.script(&["fake done"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the verify command", || {
+        job.logs_dir().join("verify-T1-0001.out").exists()
+    });
+    kill(fs::read_to_string(job.pid_file()).unwrap().trim());
+    wait_until("the end of the worker", || !job.is_running());
+    assert_eq!(tasks(&job)[0].status, Status::Reported);
+
+    fs::write(rig.project.parent().unwrap().join("quick"), "x").unwrap();
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(
+        rig.calls(),
+        ["fake T1 done", "fake T1 done", "fake  complete"]
+    );
+    let second = fs::read_to_string(job.logs_dir().join("session-0002.md")).unwrap();
+    assert!(second.contains("stopped before verification"), "{second}");
+    assert_eq!(tasks(&job)[0].attempts, 0);
+}
+
+/// Ends one process, as a crash or a power cut would: it gets no chance to tidy up.
+fn kill(pid: &str) {
+    let status = if cfg!(windows) {
+        Command::new("taskkill").args(["/F", "/PID", pid]).output()
+    } else {
+        Command::new("kill").args(["-9", pid]).output()
+    };
+    assert!(status.unwrap().status.success(), "cannot kill {pid}");
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

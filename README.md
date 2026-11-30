@@ -65,7 +65,7 @@ The agent must be able to read a file and run shell commands without asking.
 1. A **job** has a goal, an acceptance text and a queue of **tasks**.
 2. The worker gives each task to a fresh agent session, with the goal, the task and shared notes.
 3. The session reports with `autopilot task done`, `block` or `add`. It can report only its own task.
-4. If a task has a **verify** command, the worker runs it. A failure opens the task again with the output attached. After 3 failed attempts the task is blocked and you are told.
+4. A report is only a claim: the task shows as **reported** until the worker has checked it. If the worker dies first, the task runs again. If a task has a **verify** command, the worker runs it. A failure opens the task again with the output attached. After 3 failed attempts the task is blocked and you are told.
 5. When nothing is waiting, a **review session** checks the goal. It adds tasks or completes the job.
 
 The job ends as **completed**, **needs input** (only you can unblock what is left), **failed** (a limit was reached), **paused** or **stopped**. Limits on sessions, hours, review rounds and sessions without progress keep it from running forever.

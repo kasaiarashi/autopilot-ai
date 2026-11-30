@@ -893,7 +893,13 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 task.changelist = changelist;
                 Ok(())
             })?;
-            queue.finish(&id, Status::Done, &result)?;
+            // A session's word is checked first; the worker then marks the task done.
+            let status = if std::env::var_os("AUTOPILOT_SESSION").is_some() {
+                Status::Reported
+            } else {
+                Status::Done
+            };
+            queue.finish(&id, status, &result)?;
             say!("{}", ui::ok(format!("Task {id} is reported done.")));
         }
         TaskCommand::Block { id, reason, job } => {

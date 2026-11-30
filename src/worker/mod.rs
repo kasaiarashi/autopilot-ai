@@ -96,6 +96,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
 
     let mut state = dir.load_state()?;
     state.running.clear();
+    reopen_unverified(dir)?;
     let shared = Arc::new(Shared::new(home.clone(), dir.clone(), job, config));
     let (sender, receiver) = mpsc::channel();
     let mut worker = Worker {
@@ -134,6 +135,22 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     worker.end(finish)?;
     remove_if_present(&dir.pid_file())?;
     Ok(status)
+}
+
+/// A worker that was killed can leave a report that it never checked. The task runs again.
+fn reopen_unverified(dir: &JobDir) -> Result<()> {
+    let queue = dir.queue();
+    for task in queue.tasks()? {
+        if task.status == Status::Reported {
+            queue.update(&task.id, |t| {
+                t.status = Status::Active;
+                t.last_failure =
+                    "Reported done, but the worker stopped before verification.".into();
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn check_patterns(job: &Job, config: &Config) -> Result<()> {

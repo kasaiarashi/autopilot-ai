@@ -31,6 +31,10 @@ pub struct Agent {
     /// The folder that holds the user's skills, relative to the user's home folder.
     #[serde(default)]
     pub skill_dir: Option<String>,
+    /// Added in a Perforce job, for an agent that can run hooks. `{settings}` is replaced with a
+    /// settings file in the form of Claude Code, whose hooks open files before the agent writes them.
+    #[serde(default)]
+    pub hook_args: Vec<String>,
     /// The format of the output, for the live transcript.
     #[serde(default)]
     pub stream: Format,
@@ -59,6 +63,8 @@ pub struct AgentOverride {
     pub args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,6 +99,7 @@ pub fn all(config: &Config) -> Result<BTreeMap<String, Agent>> {
                     commands: commands.clone(),
                     args: args.clone(),
                     model_args: Vec::new(),
+                    hook_args: Vec::new(),
                     skill_dir: None,
                     stream: Format::Text,
                     limit_patterns: Vec::new(),
@@ -110,6 +117,9 @@ pub fn all(config: &Config) -> Result<BTreeMap<String, Agent>> {
         }
         if let Some(model_args) = &change.model_args {
             agent.model_args = model_args.clone();
+        }
+        if let Some(hook_args) = &change.hook_args {
+            agent.hook_args = hook_args.clone();
         }
         if let Some(skill_dir) = &change.skill_dir {
             agent.skill_dir = Some(skill_dir.clone());
@@ -143,6 +153,15 @@ impl Agent {
     /// The full path of the agent's program, when it is installed.
     pub fn program(&self) -> Option<PathBuf> {
         self.commands.iter().find_map(|command| which(command))
+    }
+
+    /// The arguments that give the agent the hooks of this settings file. Empty when it has none.
+    pub fn hook_arguments(&self, settings: &Path) -> Vec<OsString> {
+        let settings = settings.to_string_lossy();
+        self.hook_args
+            .iter()
+            .map(|argument| OsString::from(argument.replace("{settings}", &settings)))
+            .collect()
     }
 
     pub fn arguments(&self, values: &Placeholders, model: Option<&str>) -> Vec<OsString> {

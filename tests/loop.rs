@@ -128,6 +128,18 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "p4_commands_take_only_files_that_are_safe",
+            p4_commands_take_only_files_that_are_safe,
+        ),
+        (
+            "p4_hooks_open_files_and_refuse_the_rest",
+            p4_hooks_open_files_and_refuse_the_rest,
+        ),
+        (
+            "a_hooked_agent_fills_its_changelist",
+            a_hooked_agent_fills_its_changelist,
+        ),
+        (
             "a_killed_worker_leaves_no_unchecked_task_done",
             a_killed_worker_leaves_no_unchecked_task_done,
         ),
@@ -174,7 +186,7 @@ fn main() {
 
 /// Each session takes the first line of `<home>/script`: `<agent> <behaviour>`.
 fn fake_agent(arguments: &[String]) -> i32 {
-    let name = arguments.last().expect("the agent name");
+    let name = arguments.get(1).expect("the agent name");
     let home = PathBuf::from(std::env::var("AUTOPILOT_HOME").unwrap());
     let task = std::env::var("AUTOPILOT_TASK").unwrap();
     let prompt = arguments[0]
@@ -344,6 +356,64 @@ fn fake_agent(arguments: &[String]) -> i32 {
                 &number,
             ]);
         }
+        // What Claude Code does with the settings it is given: it runs the hook command around each write.
+        "p4-hooked" => {
+            let settings: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(arguments.get(2).expect("the settings file")).unwrap(),
+            )
+            .unwrap();
+            let command = |event: &str| {
+                settings["hooks"][event][0]["hooks"][0]["command"]
+                    .as_str()
+                    .expect("a hook command")
+                    .to_string()
+            };
+            let run = |event: &str, tool: &str, input: serde_json::Value| {
+                let call = serde_json::json!({
+                    "hook_event_name": event, "tool_name": tool, "tool_input": input, "cwd": folder,
+                });
+                run_shell_with_input(&command(event), &call.to_string())
+            };
+            let write = |name: &str, content: &str| {
+                let input = serde_json::json!({ "file_path": folder.join(name) });
+                let before = run("PreToolUse", "Write", input.clone());
+                assert!(before.status.success(), "{before:?}");
+                if String::from_utf8_lossy(&before.stdout).contains("deny") {
+                    return false;
+                }
+                writable(&folder.join(name).exists().then(|| folder.join(name)));
+                fs::write(folder.join(name), content).unwrap();
+                let after = run("PostToolUse", "Write", input);
+                assert!(after.status.success(), "{after:?}");
+                true
+            };
+            assert!(
+                run("SessionStart", "", serde_json::json!({}))
+                    .status
+                    .success()
+            );
+            assert!(write("a.txt", "changed through a hook\n"));
+            assert!(write("made.txt", "new\n"));
+            assert!(
+                !write("user.txt", "taken over\n"),
+                "the user's file was let through"
+            );
+            let number = given_changelist(&prompt);
+            let opened = p4(&folder, &["opened", "-c", &number]);
+            assert!(
+                opened.contains("a.txt") && opened.contains("made.txt"),
+                "{opened}"
+            );
+            report(&[
+                "task",
+                "done",
+                &task,
+                "--result",
+                "done",
+                "--changelist",
+                &number,
+            ]);
+        }
         "p4-nothing" => report(&["task", "done", &task, "--result", "nothing", "--no-changes"]),
         "see-env" => {
             assert!(std::env::var("GATE_TEST_BLOCKED").is_err(), "not removed");
@@ -452,6 +522,41 @@ fn p4(folder: &Path, arguments: &[&str]) -> String {
     text
 }
 
+/// Runs a command line in the platform's shell, with text on its standard input.
+fn run_shell_with_input(line: &str, input: &str) -> Output {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd.exe");
+        command.raw_arg(format!("/d /s /c \"{line}\""));
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", line]);
+        command
+    };
+    with_input(&mut command, input)
+}
+
+fn with_input(command: &mut Command, input: &str) -> Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 /// "**Your changelist is 12.**"
 fn given_changelist(prompt: &str) -> String {
     prompt
@@ -483,10 +588,29 @@ fn tagged(output: &str, field: &str) -> String {
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
-fn writable(path: &Path) {
+fn writable(path: &(impl MaybePath + ?Sized)) {
+    let Some(path) = path.path() else {
+        return;
+    };
     let mut permissions = fs::metadata(path).unwrap().permissions();
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions).unwrap();
+}
+
+trait MaybePath {
+    fn path(&self) -> Option<&Path>;
+}
+
+impl MaybePath for PathBuf {
+    fn path(&self) -> Option<&Path> {
+        Some(self)
+    }
+}
+
+impl MaybePath for Option<PathBuf> {
+    fn path(&self) -> Option<&Path> {
+        self.as_deref()
+    }
 }
 
 fn append(path: &Path, line: &str) {
@@ -1646,6 +1770,410 @@ fn kill(pid: &str) {
         Command::new("kill").args(["-9", pid]).output()
     };
     assert!(status.unwrap().status.success(), "cannot kill {pid}");
+}
+
+/// A workspace where text files are always writable and `.bin` files are locked, as in a project that
+/// keeps code editable. The user has `user.txt` open in the default changelist.
+struct Depot {
+    rig: Rig,
+    /// The changelist of the pretended task.
+    change: String,
+    /// The pretended start of the session.
+    since: String,
+}
+
+impl Depot {
+    fn new() -> Option<Self> {
+        let mut rig = Rig::new();
+        if !rig.with_perforce() {
+            println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
+            return None;
+        }
+        let typemap = "Typemap:\n\ttext+w //....code\n\tbinary+l //....bin\n";
+        let mut command = rig.p4_command(&["typemap", "-i"]);
+        assert!(with_input(&mut command, typemap).status.success());
+        let seed = new_change(&rig, "more files");
+        for name in [
+            "clean.code",
+            "unsaved.code",
+            "gone.code",
+            "theirs.code",
+            "old.code",
+            "move.code",
+            "tex.bin",
+        ] {
+            fs::write(
+                rig.project.join(name),
+                "first
+",
+            )
+            .unwrap();
+            rig.p4(&["add", "-c", &seed, name]);
+        }
+        rig.p4(&["submit", "-c", &seed]);
+        let change = new_change(&rig, "autopilot job T1: work");
+        // Work of the user that is not open, and a file of theirs that Perforce does not know.
+        fs::write(
+            rig.project.join("unsaved.code"),
+            "the user's unsaved edit\n",
+        )
+        .unwrap();
+        fs::remove_file({
+            let gone = rig.project.join("gone.code");
+            writable(&gone);
+            gone
+        })
+        .unwrap();
+        let notes = rig.project.join("users-notes.code");
+        fs::write(&notes, "private\n").unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&notes)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let other = new_change(&rig, "the user's own changelist");
+        rig.p4(&["edit", "-c", &other, "theirs.code"]);
+        let since = chrono::Local::now().timestamp() - 5;
+        Some(Self {
+            rig,
+            change,
+            since: since.to_string(),
+        })
+    }
+
+    /// `autopilot`, as a session of the task runs it. An empty `change` is a session without one.
+    fn session(&self, arguments: &[&str], change: &str) -> Command {
+        let temp = self.rig.home.join("temp");
+        fs::create_dir_all(&temp).unwrap();
+        let mut command = self.rig.command(arguments);
+        command
+            .env("AUTOPILOT_P4_FOLDER", &self.rig.project)
+            .env("AUTOPILOT_P4_CHANGE", change)
+            .env("AUTOPILOT_P4_SINCE", &self.since)
+            .env("AUTOPILOT_P4_SUBMIT", "0")
+            .env("AUTOPILOT_P4_HEARTBEAT", self.rig.home.join("heartbeat"))
+            .env("AUTOPILOT_TEMP", temp)
+            .env("P4IGNORE", ".p4ignore");
+        command
+    }
+
+    fn does(&self, arguments: &[&str]) {
+        let output = self.session(arguments, &self.change).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+
+    fn refuses(&self, arguments: &[&str], words: &str) {
+        let output = self.session(arguments, &self.change).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{arguments:?} was allowed");
+        assert!(said.contains(words), "{arguments:?}: {said}");
+    }
+
+    /// The names of the open files with their action and changelist.
+    fn opened(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .rig
+            .p4(&["opened"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("//depot/"))
+            .map(|line| {
+                let (name, rest) = line.split_once('#').unwrap();
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let change = if words[3] == "default" {
+                    "default"
+                } else {
+                    words[4]
+                };
+                format!("{name} {} {change}", words[2])
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.rig.project.join(name)).unwrap()
+    }
+
+    /// A second workspace submits a new revision of a file.
+    fn someone_submits(&self, name: &str, text: &str) {
+        let root = self.rig.home.parent().unwrap().join("someone");
+        fs::create_dir_all(&root).unwrap();
+        let theirs = |arguments: &[&str]| {
+            let mut command = self.rig.p4_command(arguments);
+            command
+                .env("P4CLIENT", "someone")
+                .env("PWD", &root)
+                .current_dir(&root);
+            command
+        };
+        let form = format!(
+            "Client: someone
+Root: {}
+View:
+	//depot/... //someone/...
+",
+            root.display()
+        );
+        assert!(
+            with_input(&mut theirs(&["client", "-i"]), &form)
+                .status
+                .success()
+        );
+        let run = |arguments: &[&str]| {
+            let output = theirs(arguments).output().unwrap();
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+        };
+        run(&["sync", &format!("//depot/{name}")]);
+        run(&["edit", name]);
+        writable(&root.join(name));
+        fs::write(root.join(name), text).unwrap();
+        run(&["submit", "-d", "theirs", &format!("//depot/{name}")]);
+    }
+
+    /// What the user had is as it was.
+    fn the_user_lost_nothing(&self) {
+        assert_eq!(self.text("unsaved.code"), "the user's unsaved edit\n");
+        assert_eq!(self.text("users-notes.code"), "private\n");
+        assert_eq!(self.text("user.txt"), "the user's edit\n");
+        assert!(!self.rig.project.join("gone.code").exists());
+        let opened = self.opened();
+        assert!(
+            opened.contains(&"user.txt edit default".to_string()),
+            "{opened:?}"
+        );
+        let in_default = opened.iter().filter(|l| l.ends_with(" default")).count();
+        assert_eq!(in_default, 1, "{opened:?}");
+        for name in ["unsaved", "gone", "users-notes"] {
+            assert!(!opened.iter().any(|l| l.starts_with(name)), "{opened:?}");
+        }
+    }
+}
+
+/// An empty numbered changelist.
+fn new_change(rig: &Rig, description: &str) -> String {
+    let form = format!(
+        "Change: new
+
+Description:
+	{description}
+"
+    );
+    let output = with_input(&mut rig.p4_command(&["change", "-i"]), &form);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.split_whitespace().nth(1).expect(&text).to_string()
+}
+
+fn p4_commands_take_only_files_that_are_safe() {
+    let Some(depot) = Depot::new() else {
+        return;
+    };
+    let n = depot.change.clone();
+    let project = depot.rig.project.clone();
+
+    depot.does(&["p4", "edit", "clean.code"]);
+    depot.does(&["p4", "edit", "clean.code"]);
+    depot.refuses(&["p4", "edit", "user.txt"], "the default changelist");
+    depot.refuses(&["p4", "edit", "theirs.code"], "is open in changelist");
+    depot.refuses(&["p4", "edit", "unsaved.code"], "nobody opened it");
+    depot.refuses(&["p4", "edit", "gone.code"], "deleted without being opened");
+    depot.refuses(&["p4", "delete", "unsaved.code"], "nobody opened it");
+    depot.refuses(&["p4", "delete", "user.txt"], "the default changelist");
+    depot.refuses(&["p4", "delete", "users-notes.code"], "before this session");
+    depot.refuses(&["p4", "add", "users-notes.code"], "before this session");
+    depot.refuses(
+        &["p4", "move", "unsaved.code", "moved.code"],
+        "nobody opened it",
+    );
+    depot.refuses(&["p4", "move", "clean.code", "user.txt"], "exists already");
+    depot.refuses(&["p4", "edit", "never-was.code"], "autopilot p4 add");
+
+    fs::write(project.join("made.code"), "new\n").unwrap();
+    depot.does(&["p4", "add", "made.code"]);
+    fs::write(project.join("odd@1#2%.code"), "new\n").unwrap();
+    depot.does(&["p4", "add", "odd@1#2%.code"]);
+    // An ignored file is no part of Perforce, and that is fine.
+    fs::write(project.join(".p4ignore"), "ignored.log\n.p4ignore\n").unwrap();
+    fs::write(project.join("ignored.log"), "log\n").unwrap();
+    depot.does(&["p4", "add", "ignored.log"]);
+    depot.does(&["p4", "delete", "old.code"]);
+    assert!(!project.join("old.code").exists());
+    depot.does(&["p4", "move", "move.code", "sub dir/moved.code"]);
+    // A file that the task opened itself can still be deleted.
+    depot.does(&["p4", "delete", "clean.code"]);
+    fs::write(project.join("short.code"), "new\n").unwrap();
+    depot.does(&["p4", "add", "short.code"]);
+    depot.does(&["p4", "delete", "short.code"]);
+    assert!(!project.join("short.code").exists());
+
+    let opened = depot.opened();
+    let ours: Vec<&str> = opened
+        .iter()
+        .filter_map(|line| line.strip_suffix(&format!(" {n}")))
+        .collect();
+    assert_eq!(
+        ours,
+        [
+            "clean.code delete",
+            "made.code add",
+            "move.code move/delete",
+            "odd%401%232%25.code add",
+            "old.code delete",
+            "sub dir/moved.code move/add",
+        ],
+        "{opened:?}"
+    );
+    depot.the_user_lost_nothing();
+
+    // Someone else submits a newer binary. Perforce cannot merge it, so it is synced before the edit.
+    depot.someone_submits(
+        "tex.bin", "theirs
+",
+    );
+    assert_eq!(
+        depot.text("tex.bin"),
+        "first
+"
+    );
+    depot.does(&["p4", "edit", "tex.bin"]);
+    assert_eq!(
+        depot.text("tex.bin"),
+        "theirs
+"
+    );
+    assert!(
+        depot
+            .rig
+            .p4(&["fstat", "-T", "haveRev", "tex.bin"])
+            .contains("haveRev 2")
+    );
+
+    // A session without a changelist, such as a review, opens nothing.
+    let output = depot
+        .session(&["p4", "edit", "a.txt"], "")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!depot.opened().iter().any(|line| line.starts_with("a.txt")));
+    // Outside a session the commands do nothing at all.
+    assert!(
+        !depot
+            .rig
+            .autopilot(&["p4", "edit", "a.txt"])
+            .status
+            .success()
+    );
+}
+
+fn p4_hooks_open_files_and_refuse_the_rest() {
+    let Some(depot) = Depot::new() else {
+        return;
+    };
+    let project = depot.rig.project.clone();
+    let hook = |event: &str, tool: &str, input: serde_json::Value| {
+        let call = serde_json::json!({
+            "hook_event_name": event, "tool_name": tool, "tool_input": input, "cwd": project,
+        });
+        let mut command = depot.session(&["p4", "hook"], &depot.change);
+        let output = with_input(&mut command, &call.to_string());
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), said)
+    };
+    let write =
+        |event: &str, name: &str| hook(event, "Edit", serde_json::json!({ "file_path": name }));
+    let allowed = (Some(0), String::new());
+
+    assert_eq!(hook("SessionStart", "", serde_json::json!({})), allowed);
+    assert!(depot.rig.home.join("heartbeat").is_file());
+    assert_eq!(write("PreToolUse", "clean.code"), allowed);
+    for name in [
+        "user.txt",
+        "unsaved.code",
+        "theirs.code",
+        "users-notes.code",
+        "gone.code",
+    ] {
+        let (code, said) = write("PreToolUse", name);
+        assert!(
+            code == Some(0) && said.contains("\"permissionDecision\":\"deny\""),
+            "{name}: {said}"
+        );
+    }
+    assert_eq!(write("PreToolUse", "fresh.code"), allowed);
+    fs::write(project.join("fresh.code"), "new\n").unwrap();
+    assert_eq!(write("PostToolUse", "fresh.code"), allowed);
+    let opened = depot.opened();
+    for file in ["clean.code edit", "fresh.code add"] {
+        assert!(
+            opened.contains(&format!("{file} {}", depot.change)),
+            "{opened:?}"
+        );
+    }
+    // A file outside the workspace, such as a note in the temp folder, is none of Perforce's business.
+    let outside = depot.rig.home.join("note.md");
+    assert_eq!(write("PreToolUse", &outside.display().to_string()), allowed);
+
+    let shell = |line: &str| hook("PreToolUse", "Bash", serde_json::json!({ "command": line })).1;
+    assert!(shell("p4 sync").contains("deny"));
+    assert!(shell("cbt submit --no-submit").contains("deny"));
+    assert_eq!(shell("p4 opened"), "");
+    depot.the_user_lost_nothing();
+
+    // What cannot be checked is refused: broken input, and a server that does not answer.
+    let mut command = depot.session(&["p4", "hook"], &depot.change);
+    assert_eq!(with_input(&mut command, "not json").status.code(), Some(2));
+    let mut command = depot.session(&["p4", "hook"], &depot.change);
+    command.env("P4PORT", "127.0.0.1:1");
+    let call = serde_json::json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Write",
+        "tool_input": { "file_path": "a.txt" }, "cwd": project,
+    });
+    assert_eq!(
+        with_input(&mut command, &call.to_string()).status.code(),
+        Some(2)
+    );
+}
+
+fn a_hooked_agent_fills_its_changelist() {
+    let mut rig = Rig::new();
+    if !rig.with_perforce() {
+        println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
+        return;
+    }
+    let settings = rig.home.join("config.toml");
+    let text = fs::read_to_string(&settings).unwrap();
+    let hooked = text.replace(
+        "[agents.fake]\n",
+        "[agents.fake]\nhook_args = [\"{settings}\"]\n",
+    );
+    assert_ne!(text, hooked);
+    fs::write(&settings, hooked).unwrap();
+
+    let job = rig.create(serde_json::json!({ "perforce": "changelist" }));
+    rig.script(&["fake p4-hooked", "fake nothing", "fake complete"]);
+    // The review session runs no hook here, which the worker must notice.
+    rig.script_for("", &["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let number = tasks(&job)[0].changelist.unwrap().to_string();
+    let opened = rig.p4(&["opened", "-c", &number]);
+    assert!(
+        opened.contains("a.txt") && opened.contains("made.txt"),
+        "{opened}"
+    );
+    assert!(
+        rig.p4(&["opened"])
+            .contains("user.txt#1 - edit default change")
+    );
+    let user = fs::read_to_string(rig.project.join("user.txt")).unwrap();
+    assert_eq!(user, "the user's edit\n");
+    let events = fs::read_to_string(job.events_file()).unwrap();
+    assert_eq!(
+        events.matches("the Perforce hooks did not run").count(),
+        1,
+        "{events}"
+    );
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

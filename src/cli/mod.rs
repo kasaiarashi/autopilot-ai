@@ -7,6 +7,8 @@ use crate::agents;
 use crate::cleanup;
 use crate::integrate::{self, Outcome};
 use crate::notify::{Level, Note, Notifier};
+use crate::perforce::hook::{self, Reply};
+use crate::perforce::open::{Answer, State};
 use crate::say;
 use crate::store::{
     self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Project, SharedLimits,
@@ -16,8 +18,8 @@ use crate::ui::{self, BOLD, CYAN, DIM, HEADING, paint};
 use crate::worker::{self, detach};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command as Program;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +54,9 @@ enum Command {
     /// Used by the reviewer of a change
     #[command(subcommand)]
     Review(ReviewCommand),
+    /// Used by a session of a Perforce job: open its files in the task's changelist
+    #[command(subcommand)]
+    P4(P4Command),
     /// Check the installed agents, the skill files and the settings
     Doctor,
     /// Show or change settings
@@ -333,6 +338,30 @@ struct AddArgs {
 }
 
 #[derive(Subcommand)]
+enum P4Command {
+    /// Open files before you change them with a shell command or a tool
+    Edit {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Add new files that you made
+    Add {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Delete files, on disk and in Perforce
+    Delete {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Move or rename a file
+    Move { from: PathBuf, to: PathBuf },
+    /// Answers a hook of the agent, which it reads from standard input
+    #[command(hide = true)]
+    Hook,
+}
+
+#[derive(Subcommand)]
 enum ReviewCommand {
     /// The change may be delivered
     Approve {
@@ -404,6 +433,7 @@ pub fn run() -> Result<()> {
             say!("Recorded: {word}.");
             Ok(())
         }
+        Command::P4(command) => p4(command),
         Command::Doctor => doctor(&home),
         Command::Config(command) => config(&home, command),
         Command::Integrate(args) => integrate_command(&home, args),
@@ -947,6 +977,86 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn p4(command: P4Command) -> Result<()> {
+    if let P4Command::Hook = command {
+        p4_hook();
+        return Ok(());
+    }
+    let workspace = hook::current()?;
+    let full = |path: &PathBuf| std::path::absolute(path);
+    let mut refused = Vec::new();
+    let mut run = |path: &Path, answer: Result<Answer>| -> Result<()> {
+        match answer? {
+            Answer::Done => say!("{}", ui::ok(path.display())),
+            Answer::Refused(why) => refused.push(why),
+        }
+        Ok(())
+    };
+    match command {
+        P4Command::Edit { files } => {
+            for file in files {
+                let file = full(&file)?;
+                let answer = match workspace.state(&file)? {
+                    State::Untracked => Ok(Answer::Refused(format!(
+                        "{} is not in Perforce: make it, then run `autopilot p4 add`",
+                        file.display()
+                    ))),
+                    _ => workspace.before_write(&file),
+                };
+                run(&file, answer)?;
+            }
+        }
+        P4Command::Add { files } => {
+            for file in files {
+                let file = full(&file)?;
+                run(&file, workspace.add(&file))?;
+            }
+        }
+        P4Command::Delete { files } => {
+            for file in files {
+                let file = full(&file)?;
+                run(&file, workspace.delete(&file))?;
+            }
+        }
+        P4Command::Move { from, to } => {
+            let (from, to) = (full(&from)?, full(&to)?);
+            run(&to, workspace.rename(&from, &to))?;
+        }
+        P4Command::Hook => {}
+    }
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    Ok(())
+}
+
+/// A hook refuses with exit code 2. So does everything that goes wrong here.
+fn p4_hook() {
+    let mut input = String::new();
+    let reply = std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| hook::answer(&input));
+    let complaint = match reply {
+        Ok(Reply::Allow) => return,
+        Ok(Reply::Deny(why)) => {
+            say!(
+                "{}",
+                serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": why,
+                }})
+            );
+            return;
+        }
+        Ok(Reply::Complain(why)) => why,
+        Err(error) => format!("autopilot could not check this call, so it is refused: {error:#}"),
+    };
+    anstream::eprintln!("{complaint}");
+    std::process::exit(2);
 }
 
 fn config(home: &Home, command: ConfigCommand) -> Result<()> {

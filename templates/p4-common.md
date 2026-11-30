@@ -10,11 +10,13 @@ This project is in Perforce. You run the `p4` commands yourself. **The user and 
 
 1. **Open before.** `{{p4_baseline}}` lists the files that were already open when this session started. Except for those in changelist {{p4_changelist}}, they belong to the user or to someone else. Do not edit, move, reopen, revert or submit them. The worker checks that none of them is in your changelist.
 2. **Description.** The description must keep the text `autopilot {{job_id}} {{task_id}}:`, which ties the changelist to this task. To describe the work as the rules of this job ask, change only this changelist: `p4 --field "Description=<text that keeps that marker>" change -o {{p4_changelist}} | p4 change -i` (always with the number).
-3. **Each file, before you change it:**
-   - An existing file: first `p4 diff -se <file>` (it names a file that was changed without being opened: then it is the user's work, leave it) and `p4 opened -a <file>` (someone else who has an exclusively locked file open must not be disturbed). Then `p4 edit -c {{p4_changelist}} <file>`.
-   - A new file: create it, then `p4 add -c {{p4_changelist}} <file>`.
-   - Delete or rename: `p4 delete -c {{p4_changelist}} <file>`, or `p4 edit -c {{p4_changelist}} <old>` and `p4 move -c {{p4_changelist}} <old> <new>`.
-   - A tool or a build that changed or made files you need: `p4 reconcile -c {{p4_changelist}} <each exact file>`.
+3. **Every file you change must be open in changelist {{p4_changelist}}, from the moment you change it.** Code files are often always writable: Perforce will not stop you from changing one that is not open, and such a change is not delivered.
+   - If your agent opens files by itself (a hook), your file edit tools need nothing more: they open a file before they write it, and add a new one after. When a hook refuses a file, do what its message says. Never get around it with a shell command.
+   - **Before** a shell command, script or tool changes a file: `{{autopilot}} p4 edit <files>`.
+   - A new file that a shell command or tool made: `{{autopilot}} p4 add <files>`.
+   - Delete or rename: `{{autopilot}} p4 delete <files>`, `{{autopilot}} p4 move <old> <new>`.
+   - These commands refuse a file that holds someone else's work. Do not use `p4 edit`, `add`, `delete`, `move` or `reconcile` yourself to do what they refused.
+   - Never run a plain `p4 sync`: it silently overwrites changes that nobody opened.
    If your task needs a file that you must not touch, block the task and say which file and who has it.
 4. Use local file paths. In Git Bash, a depot path that starts with `//` is changed by the shell: run such a command in PowerShell or cmd.
 5. If the server cannot be reached or you are not logged in, do not try to log in or to work around it: block the task with the exact message.

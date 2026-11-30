@@ -9,7 +9,7 @@ use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
 use crate::git;
 use crate::notify::{Level, Note, Notifier};
-use crate::perforce::{self, Verdict};
+use crate::perforce::{self, Verdict, hook};
 use crate::store::{self, Config, Delivery, Home, Job, JobDir, Kind, Status, Task};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, TimeZone};
@@ -541,7 +541,7 @@ fn agent_session(
         "Read the file {} and follow it exactly.",
         prompt_file.display()
     );
-    let arguments = chosen.agent.arguments(
+    let mut arguments = chosen.agent.arguments(
         &Placeholders {
             prompt: &launch,
             job_dir: shared.dir.root(),
@@ -550,6 +550,19 @@ fn agent_session(
         },
         chosen.model.as_deref(),
     );
+    let mut environment = shared.environment(task_id, &place.lane, number)?;
+    let hooks = PerforceHooks::set_up(
+        shared,
+        chosen,
+        &place.folder,
+        perforce_task.as_ref().map(|p| p.number),
+        &file("hooks.json"),
+        &file("p4-hooks"),
+    )?;
+    if let Some(hooks) = &hooks {
+        arguments.extend(hooks.arguments.iter().cloned());
+        environment.extend(hooks.environment.iter().cloned());
+    }
     let transcript_file = file("log");
     let errors = file("err");
     let max_bytes = shared.config.cleanup.max_transcript_mb * 1024 * 1024;
@@ -560,7 +573,7 @@ fn agent_session(
     let mut running = process::spawn(
         shared.guarded(process::program_command(&chosen.program, &arguments)),
         &place.folder,
-        &shared.environment(task_id, &place.lane, number)?,
+        &environment,
         Output::Pipe,
         &errors,
     )?;
@@ -605,6 +618,13 @@ fn agent_session(
     };
     outcome.interrupted = end == End::Interrupted;
     outcome.succeeded = end.succeeded() && !stream_failed;
+    if outcome.succeeded && hooks.as_ref().is_some_and(PerforceHooks::did_not_run) {
+        let why = format!(
+            "The Perforce hooks of session {number} never ran, so its edits were not opened automatically. Check the changelist and `p4 reconcile -n` before you rely on it."
+        );
+        shared.log(&why);
+        shared.notify(Level::Warning, "the Perforce hooks did not run", vec![why]);
+    }
     outcome.failed_fast = seconds < shared.config.worker.fast_failure_seconds;
 
     // The agent said so itself: this holds whatever else happened.
@@ -788,6 +808,53 @@ fn check_delivery(
         outcome.blocked = 1;
     }
     Ok(false)
+}
+
+/// What lets a session of a Perforce job open its files: the variables that `autopilot p4` reads, and
+/// for an agent with hooks, the arguments that install them.
+struct PerforceHooks {
+    environment: Vec<(String, OsString)>,
+    arguments: Vec<OsString>,
+    heartbeat: PathBuf,
+}
+
+impl PerforceHooks {
+    /// `None` when the job does not use Perforce.
+    fn set_up(
+        shared: &Shared,
+        chosen: &Chosen,
+        folder: &Path,
+        change: Option<u32>,
+        settings: &Path,
+        heartbeat: &Path,
+    ) -> Result<Option<Self>> {
+        if shared.job.perforce == Delivery::Off {
+            return Ok(None);
+        }
+        remove_if_present(heartbeat)?;
+        let environment = hook::Session {
+            folder,
+            change,
+            since: u64::try_from(Local::now().timestamp())?,
+            may_submit: shared.job.perforce == Delivery::Submit,
+            heartbeat,
+        }
+        .environment();
+        let arguments = chosen.agent.hook_arguments(settings);
+        if !arguments.is_empty() {
+            store::write_json(settings, &hook::settings(&std::env::current_exe()?))?;
+        }
+        Ok(Some(Self {
+            environment,
+            arguments,
+            heartbeat: heartbeat.to_path_buf(),
+        }))
+    }
+
+    /// True for an agent that was given hooks and never ran one.
+    fn did_not_run(&self) -> bool {
+        !self.arguments.is_empty() && !self.heartbeat.exists()
+    }
 }
 
 /// What a Perforce task's session was given.
@@ -1066,7 +1133,7 @@ fn review(
         "Read the file {} and follow it exactly.",
         prompt_file.display()
     );
-    let arguments = chosen.agent.arguments(
+    let mut arguments = chosen.agent.arguments(
         &Placeholders {
             prompt: &launch,
             job_dir: shared.dir.root(),
@@ -1077,6 +1144,19 @@ fn review(
     );
     let mut environment = shared.environment(None, &place.lane, place.number)?;
     environment.push(("AUTOPILOT_VERDICT".into(), verdict.clone().into()));
+    // A reviewer has no changelist, so it can open nothing.
+    let hooks = PerforceHooks::set_up(
+        shared,
+        chosen,
+        &place.folder,
+        None,
+        &file("hooks.json"),
+        &file("p4-hooks"),
+    )?;
+    if let Some(hooks) = hooks {
+        arguments.extend(hooks.arguments);
+        environment.extend(hooks.environment);
+    }
     let transcript = Arc::new(Mutex::new(Transcript::create(
         &file("log"),
         chosen.agent.stream,

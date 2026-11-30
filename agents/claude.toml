@@ -4,6 +4,7 @@ commands = ["claude"]
 # --disallowedTools takes several values, so another flag must follow it.
 args = ["-p", "{prompt}", "--dangerously-skip-permissions", "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "--output-format", "stream-json", "--verbose", "--add-dir", "{job_dir}", "--add-dir", "{temp_dir}"]
 stream = "claude"
+hook_args = ["--settings", "{settings}"]
 model_args = ["--model", "{model}"]
 tested = true
 skill_dir = ".claude/skills"

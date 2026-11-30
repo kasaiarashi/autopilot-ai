@@ -247,6 +247,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot task order "also update the docs"` | Add work that runs next; the newest order first. `--id`, `--acceptance`, `--plan`. |
 | `autopilot p4 edit` / `add` / `delete` / `move` | For sessions of a Perforce job: open files in the task's changelist. |
 | `autopilot task list` / `add` / `set` / `reopen <id>` | Manage the queue. |
+| `autopilot task import --from queue.json [--dry-run]` | Take over another loop's queue. The file holds `items` with `id`, `title`, `kind` (`implement`, `plan`, `command`), `status` (`open`, `active`, `done`, `parked`), `owner`, `acceptance`, `result` and `command` (its arguments, after `--command-prefix`). Ids stay. The active item runs first, then the owner's, then the others; parked ones become blocked. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
 | `autopilot job list` / `remove <id>` | All jobs; delete one. |

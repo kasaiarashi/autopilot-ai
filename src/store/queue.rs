@@ -157,6 +157,25 @@ impl Queue {
         })
     }
 
+    /// Adds tasks that have a history already, at the end, in one change: all or none. With `dry_run`
+    /// only the checks run.
+    pub fn import(&self, new: Vec<(NewTask, Status, String)>, dry_run: bool) -> Result<()> {
+        let add = |tasks: &mut Vec<Task>| {
+            for (item, status, result) in new {
+                let mut task = build(tasks, item)?;
+                task.status = status;
+                task.result = result;
+                tasks.push(task);
+            }
+            check_lane_order(tasks)
+        };
+        if dry_run {
+            let mut tasks = self.tasks()?;
+            return add(&mut tasks);
+        }
+        self.mutate(add)
+    }
+
     pub fn add(&self, new: NewTask) -> Result<Task> {
         Ok(self.add_all(vec![new])?.remove(0))
     }

@@ -140,6 +140,10 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "another_queue_can_be_imported",
+            another_queue_can_be_imported,
+        ),
+        (
             "a_state_folder_keeps_dot_autopilot_clean",
             a_state_folder_keeps_dot_autopilot_clean,
         ),
@@ -949,6 +953,22 @@ impl Rig {
         let log = fs::read_to_string(job.worker_log()).unwrap_or_default();
         println!("--- {} ended {status:?}\n{log}", job.id);
         status
+    }
+}
+
+/// A test that fails must not leave a background worker running.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let Ok(jobs) = Home::new(&self.home).list_jobs() else {
+            return;
+        };
+        for (job, _) in jobs.iter().filter(|(job, _)| job.is_running()) {
+            let _ = fs::write(job.stop_file(), "stop");
+            let began = Instant::now();
+            while job.is_running() && began.elapsed() < Duration::from_secs(15) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -2637,6 +2657,72 @@ fn rule_files_and_times_follow_the_phase() {
     });
     rig.ok(&["stop", &job.id]);
     assert_eq!(rig.calls().len(), before);
+}
+
+fn another_queue_can_be_imported() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({ "standing": {}, "tasks": [] }));
+    let item = |id: &str, status: &str, owner: bool| {
+        serde_json::json!({ "id": id, "title": format!("title {id}"), "kind": "implement",
+            "status": status, "owner": owner, "acceptance": "works", "result": "why", "command": [] })
+    };
+    let mut items = vec![
+        item("OLD-1", "done", false),
+        item("B", "open", false),
+        item("PARKED-1", "parked", false),
+        item("OWNER-NEW", "open", true),
+        item("OWNER-OLD", "open", true),
+        item("NOW", "active", false),
+        item("C", "open", false),
+    ];
+    items.push(
+        serde_json::json!({ "id": "PACK", "title": "package", "kind": "command",
+        "status": "open", "owner": false, "command": ["package", "--out", "a folder"] }),
+    );
+    let file = rig.home.join("queue.json");
+    fs::write(&file, serde_json::json!({ "items": items }).to_string()).unwrap();
+    let import = |extra: &[&str]| {
+        let mut arguments = vec!["task", "import", "--from", file.to_str().unwrap()];
+        arguments.extend(["--command-prefix", "tool", "--job", &job.id]);
+        arguments.extend(extra);
+        rig.autopilot(&arguments)
+    };
+    let dry = import(&["--dry-run"]);
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("8 items: 6 open, 1 blocked, 1 done"));
+    assert!(tasks(&job).is_empty(), "a dry run adds nothing");
+    assert!(import(&[]).status.success());
+    let all = tasks(&job);
+    let ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "OLD-1",
+            "NOW",
+            "OWNER-NEW",
+            "OWNER-OLD",
+            "B",
+            "C",
+            "PACK",
+            "PARKED-1"
+        ]
+    );
+    assert!(all.iter().all(|t| !t.priority));
+    assert_eq!(
+        all[6].command.as_deref(),
+        Some("tool package --out \"a folder\"")
+    );
+    assert_eq!(all[7].status, Status::Blocked);
+    assert!(all[7].result.contains("why"));
+    // A second import would double ids: nothing is added.
+    assert!(!import(&[]).status.success());
+    assert_eq!(tasks(&job).len(), 8);
+    // A new order goes before all of them.
+    rig.ok(&["task", "order", "first this", "--job", &job.id]);
+    rig.script(&["fake done"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the first session", || !rig.calls().is_empty());
+    rig.ok(&["stop", &job.id]);
+    assert_eq!(rig.calls()[0], "fake T1 done");
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

@@ -1,6 +1,7 @@
 //! The command line.
 
 mod create;
+mod import;
 mod view;
 
 use crate::agents;
@@ -259,6 +260,20 @@ enum TaskCommand {
         /// Add a planning task
         #[arg(long)]
         plan: bool,
+        #[command(flatten)]
+        job: TaskJob,
+    },
+    /// Take over the queue of another task loop, from its JSON file
+    Import {
+        /// A file with { "items": [ { "id", "title", "kind", "status", "owner", "acceptance", "result", "command" } ] }
+        #[arg(long)]
+        from: PathBuf,
+        /// What the arguments of a command item follow, such as the name of the project's tool
+        #[arg(long, default_value = "")]
+        command_prefix: String,
+        /// Check the file and show the result, but add nothing
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -945,6 +960,15 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     task.id
                 ))
             );
+        }
+        TaskCommand::Import {
+            from,
+            command_prefix,
+            dry_run,
+            job,
+        } => {
+            refuse_inside_session("import a queue")?;
+            import::import(&open(job)?.1, &from, &command_prefix, dry_run)?;
         }
         TaskCommand::Done {
             id,

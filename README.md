@@ -146,6 +146,25 @@ In a Perforce workspace, a job works in place and **the agents run the `p4` comm
 
 Set it in the plan, with `job create --perforce changelist`, or with `autopilot config set perforce changelist [--project]`.
 
+**Files go into the task's changelist as they change**, so nothing has to be collected later and nothing lands in your default changelist:
+
+- **Claude Code** gets hooks for each session. Before its file tools write a file, the file is opened in the task's changelist; a new file is added right after.
+- **Shell commands, scripts and other agents** use `autopilot p4 edit`, `add`, `delete` and `move`. Sessions are told to open a file before they change it.
+- A file is **refused** when it may hold someone else's work: it is open in another changelist, it was changed or deleted without being opened, or Perforce does not know it and it is older than the session. An outdated locked binary is synced safely before it is opened.
+- With Claude Code, shell commands that would lose work or fill the default changelist are refused too: a plain or forced `p4 sync`, `p4 clean`, `p4 edit` without the task's changelist, `cbt submit` and the like.
+- Review sessions have no changelist, so they can open nothing.
+
+**Warning:** where text files have the Perforce type `text+w`, a plain `p4 sync` can silently overwrite a change that was never opened, even with `noclobber` (seen on a 2025.2 test server with default settings). `p4 sync -s` kept such changes there.
+
+Limits of this:
+
+- The check of shell commands only catches mistakes. A script or tool can still change files, and **autopilot does not yet look for changes that were never opened.**
+- Claude Code runs a tool when its hook times out. A hook that crashes or is missing refuses the tool.
+- Tools that write files in other ways, such as MCP servers, are not covered.
+- For a file that Perforce does not know, "older than the session" goes by its time of last change.
+
+An agent of your own that reads Claude Code's settings format can take the hooks with `hook_args = ["--settings", "{settings}"]`.
+
 Safeguards:
 
 - **The worker creates each task's changelist**, empty. The usual `p4 change -o | p4 change -i` would move every file of your default changelist into it.
@@ -193,6 +212,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
 | `autopilot stop [--all]` | End the worker and its sessions now. |
 | `autopilot task order "also update the docs"` | Add work that runs next. |
+| `autopilot p4 edit` / `add` / `delete` / `move` | For sessions of a Perforce job: open files in the task's changelist. |
 | `autopilot task list` / `add` / `set` / `reopen <id>` | Manage the queue. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |

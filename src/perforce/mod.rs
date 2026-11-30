@@ -4,6 +4,9 @@
 //! changelist into the new one. And it checks what a session reports: the state of the changelist, and that
 //! no file that was open before the session is in it.
 
+pub mod hook;
+pub mod open;
+
 use crate::agents::which;
 use crate::store::{Delivery, normalized};
 use crate::worker::process::{self, End, Output};
@@ -14,8 +17,6 @@ use std::time::Duration;
 /// A server that does not answer must not hang the worker or `job create`.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
-/// The list of open files that a session gets is cut at this length.
-const BASELINE_LINES: usize = 2000;
 
 struct Answer {
     succeeded: bool,
@@ -113,12 +114,7 @@ pub fn opened(folder: &Path, scratch: &Path) -> Result<Vec<String>> {
     if !answer.succeeded {
         bail!("p4 opened failed: {}", answer.errors.trim());
     }
-    Ok(answer
-        .output
-        .lines()
-        .take(BASELINE_LINES)
-        .map(str::to_string)
-        .collect())
+    Ok(answer.output.lines().map(str::to_string).collect())
 }
 
 /// The text that ties a changelist to a task. The colon keeps `T1` from matching `T10`.

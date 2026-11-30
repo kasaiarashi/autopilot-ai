@@ -212,9 +212,18 @@ Beyond the title, goal, acceptance and tasks, a plan can set:
 - `rules`: instructions for every session. By default sessions do not commit or push (outside Perforce and job worktrees), and do not discard changes they did not make. These are instructions to the agent, not a sandbox.
 - `verify`: a command that must pass before the job is complete.
 - `limits`: `max_sessions`, `max_hours`, `session_minutes`, `max_attempts`, `max_review_rounds`, `max_no_progress`, `verify_minutes`, `max_parallel`.
-- `hooks`: `worktree_setup`, `before_session`, `after_task`, `after_job`. A failing `before_session` hook ends the job.
+- `hooks`: `worktree_setup`, `before_session`, `after_task`, `after_job`. When a `before_session` hook exits with a code other than 0, no agent starts. The worker sends one note with the end of the hook's output and tries again, after 1 minute at first and then after growing delays of up to 30 minutes. Such a try costs no session, attempt or session number. It ends when the hook succeeds, you stop the job, or the job reaches `max_hours`.
 
-Verify commands, command tasks and hooks run with `cmd` on Windows and `sh` elsewhere.
+Verify commands, command tasks and hooks run with `cmd` on Windows and `sh` elsewhere. Like sessions, they get these variables, with the `[policy]` environment on top:
+
+| Variable | Value |
+|---|---|
+| `AUTOPILOT_JOB` | The job id |
+| `AUTOPILOT_TASK` | The task id. Empty for the review and for job-wide commands |
+| `AUTOPILOT_SESSION` | The session number |
+| `AUTOPILOT_LANE` | The lane. Empty for the main lane |
+| `AUTOPILOT_TEMP` | The job's temp folder, also set as `TEMP`, `TMP` and `TMPDIR` |
+| `AUTOPILOT_HOME`, `AUTOPILOT_BIN` | The autopilot home and program |
 
 ## Teams, Slack and ntfy
 

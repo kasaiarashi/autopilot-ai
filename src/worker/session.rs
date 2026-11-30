@@ -318,6 +318,8 @@ pub struct Spec {
     pub note: String,
     /// The agent of the review gate. `None`: the task's own agent, in a fresh session.
     pub reviewer: Option<Chosen>,
+    /// The task was open, not left active by an earlier session.
+    pub was_open: bool,
 }
 
 #[derive(Default)]
@@ -337,6 +339,10 @@ pub struct Outcome {
     pub added: usize,
     pub completion: Option<String>,
     pub limit: Option<Limit>,
+    /// A `before_session` hook failed, so no agent started. How it ended and what it said.
+    pub hook_failed: Option<String>,
+    /// An agent session got past its `before_session` hooks.
+    pub hooks_passed: bool,
     /// The worker cannot go on.
     pub fatal: Option<String>,
 }
@@ -435,13 +441,18 @@ fn agent_session(
             return Ok(());
         }
         if !end.succeeded() {
-            outcome.fatal = Some(format!(
-                "the before_session hook failed ({}): {output}",
-                end.describe()
-            ));
+            // Nothing was tried: the task is as it was, and the scheduler tries again later.
+            if let Some(task) = task.filter(|_| spec.was_open) {
+                queue.update(&task.id, |t| {
+                    t.status = Status::Open;
+                    Ok(())
+                })?;
+            }
+            outcome.hook_failed = Some(format!("{}\n{output}", end.describe()));
             return Ok(());
         }
     }
+    outcome.hooks_passed = true;
 
     let logs = shared.dir.logs_dir();
     let file = |extension: &str| logs.join(format!("session-{number:04}.{extension}"));

@@ -99,7 +99,10 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     // reported later, by the check of the working directory.
     let _ = std::env::set_current_dir(job.project());
     fs::create_dir_all(dir.logs_dir())?;
-    project.ensure(home)?;
+    // A job whose state is elsewhere writes nothing in `.autopilot`.
+    if dir.root().starts_with(project.data()) {
+        project.ensure(home)?;
+    }
     fs::create_dir_all(&job.temp)
         .with_context(|| format!("cannot create the temp folder {}", job.temp.display()))?;
     remove_if_present(&dir.stop_file())?;
@@ -123,6 +126,8 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         retry_at: HashMap::new(),
         hook_outage: None,
         delivery: DeliveryRetry::default(),
+        unreviewed: false,
+        idle_noted: false,
         sender,
         receiver,
         waiting_note: false,
@@ -193,6 +198,9 @@ struct Worker {
     /// Set while a `before_session` hook fails or Perforce is not ready.
     hook_outage: Option<HookOutage>,
     delivery: DeliveryRetry,
+    /// A standing job: work was finished since its last review.
+    unreviewed: bool,
+    idle_noted: bool,
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
     waiting_note: bool,
@@ -353,6 +361,7 @@ impl Worker {
             started += 1;
         }
         if started > 0 || !self.state.running.is_empty() {
+            self.idle_noted = false;
             self.waiting_note = false;
             return Ok(None);
         }
@@ -384,12 +393,22 @@ impl Worker {
             }
             return Ok(None);
         }
+        // A standing job never ends because there is nothing to do: it waits for the next task. The queue
+        // is read again at every round, so a task that is added or ordered wakes it.
+        if let Some(standing) = &shared.job.standing {
+            let stuck = tasks.iter().any(is_waiting);
+            if stuck || !(standing.review && self.unreviewed) {
+                return self.idle(stuck).map(|()| None);
+            }
+        }
         if tasks.iter().any(is_waiting) {
             return Ok(Some(self.unfinished(
                 "the remaining tasks wait for work that is blocked or not merged",
             )?));
         }
-        if self.review_rounds >= shared.job.limits.max_review_rounds {
+        if shared.job.standing.is_none()
+            && self.review_rounds >= shared.job.limits.max_review_rounds
+        {
             return Ok(Some(self.unfinished(&format!(
                 "the goal was not confirmed after {} review rounds",
                 self.review_rounds
@@ -590,7 +609,21 @@ impl Worker {
         if outcome.interrupted {
             return Ok(None);
         }
-        if outcome.review {
+        self.unreviewed |= outcome.done > 0;
+        if outcome.review && shared.job.standing.is_some() {
+            self.state.review_rounds += 1;
+            // A review that ends with an error is tried again; one that ran has looked at the work.
+            if outcome.succeeded {
+                self.unreviewed = false;
+            }
+            if let Some(summary) = &outcome.completion {
+                shared.notify(
+                    Level::Good,
+                    "review passed",
+                    vec![summary.trim().to_string()],
+                );
+            }
+        } else if outcome.review {
             self.review_rounds += 1;
             self.state.review_rounds += 1;
             if let Some(summary) = &outcome.completion {
@@ -603,7 +636,8 @@ impl Worker {
         }
 
         // Progress is a task that is done (and verified) or that now waits for the user.
-        if outcome.done > 0 || outcome.blocked > 0 || outcome.deferred {
+        let passed_review = outcome.review && shared.job.standing.is_some() && outcome.succeeded;
+        if outcome.done > 0 || outcome.blocked > 0 || outcome.deferred || passed_review {
             self.no_progress = 0;
         } else {
             self.no_progress += 1;
@@ -695,6 +729,25 @@ impl Worker {
             );
         }
         self.save_state()
+    }
+
+    fn idle(&mut self, stuck: bool) -> Result<()> {
+        let current = if stuck {
+            "waiting: the open tasks need work that is blocked"
+        } else {
+            "waiting for tasks"
+        };
+        if !self.idle_noted {
+            self.idle_noted = true;
+            self.shared.log(current);
+        }
+        // A long wait is no standstill.
+        self.no_progress = 0;
+        self.state.no_progress = 0;
+        if self.state.status != JobStatus::Waiting || self.state.current != current {
+            self.set_status(JobStatus::Waiting, current)?;
+        }
+        Ok(())
     }
 
     fn wait_for_hook(&mut self) -> Result<()> {

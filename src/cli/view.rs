@@ -164,6 +164,11 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
     }
 
     say!("\n  {}", paint(HEADING, "TASKS"));
+    let id_width = tasks
+        .iter()
+        .map(|t| t.id.chars().count())
+        .max()
+        .unwrap_or(0);
     let title_width = width.saturating_sub(52).clamp(20, 60);
     for task in &tasks {
         let (icon, style) = ui::task_style(task.status);
@@ -198,7 +203,7 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
         say!(
             "  {} {} {}  {}  {}  {}",
             paint(style, icon),
-            paint(BOLD, ui::column(&task.id, 4)),
+            paint(BOLD, ui::column(&task.id, id_width.max(4))),
             ui::column(&task.title, title_width),
             paint(CYAN, ui::column(&who, 16)),
             paint(MAGENTA, ui::column(lane, 8)),

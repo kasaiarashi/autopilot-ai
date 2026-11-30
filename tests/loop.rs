@@ -140,6 +140,22 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "a_state_folder_keeps_dot_autopilot_clean",
+            a_state_folder_keeps_dot_autopilot_clean,
+        ),
+        (
+            "a_standing_job_waits_without_sessions",
+            a_standing_job_waits_without_sessions,
+        ),
+        (
+            "a_large_queue_keeps_its_ids_and_its_prompts_stay_small",
+            a_large_queue_keeps_its_ids_and_its_prompts_stay_small,
+        ),
+        (
+            "rule_files_and_times_follow_the_phase",
+            rule_files_and_times_follow_the_phase,
+        ),
+        (
             "p4_commands_take_only_files_that_are_safe",
             p4_commands_take_only_files_that_are_safe,
         ),
@@ -262,6 +278,10 @@ fn fake_agent(arguments: &[String]) -> i32 {
             report(&["job", "complete", "--summary", "all checked"]);
         }
         "add" => report(&["task", "add", "--title", "more work"]),
+        "edit-rule-file" => {
+            fs::write("work-rules.md", "Build before you report. And test it.\n").unwrap();
+            report(&["task", "done", &task, "--result", "changed the rules"]);
+        }
         // Waits for a second session, which only happens when both run at the same time.
         "meet" => {
             fs::write(home.join(format!("arrived-{task}")), "x").unwrap();
@@ -834,6 +854,14 @@ impl Rig {
             + &String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "p4 {arguments:?}: {text}");
         text
+    }
+
+    /// A real delay between tries, so that the waiting state can be seen.
+    fn retry_after_a_second(&self) {
+        let settings = self.home.join("config.toml");
+        let text = fs::read_to_string(&settings).unwrap();
+        let slower = text.replace("backoff_start_seconds = 0", "backoff_start_seconds = 1");
+        fs::write(&settings, slower).unwrap();
     }
 
     fn script_for(&self, task: &str, lines: &[&str]) {
@@ -1957,10 +1985,7 @@ fn a_failing_before_session_hook_starts_no_agent() {
         "echo $AUTOPILOT_JOB $AUTOPILOT_TASK $AUTOPILOT_SESSION >> tries.txt; echo the server is down; exit 1"
     };
     let job = rig.create(serde_json::json!({ "hooks": { "before_session": hook } }));
-    let settings = rig.home.join("config.toml");
-    let text = fs::read_to_string(&settings).unwrap();
-    let slower = text.replace("backoff_start_seconds = 0", "backoff_start_seconds = 1");
-    fs::write(&settings, slower).unwrap();
+    rig.retry_after_a_second();
     rig.script(&["fake done"]);
     rig.ok(&["start", &job.id]);
     let tries = || fs::read_to_string(rig.project.join("tries.txt")).unwrap_or_default();
@@ -2417,6 +2442,201 @@ fn a_hooked_agent_fills_its_changelist() {
         1,
         "{events}"
     );
+}
+
+fn a_state_folder_keeps_dot_autopilot_clean() {
+    let rig = Rig::new();
+    let data = rig.project.join(".autopilot");
+    fs::create_dir_all(&data).unwrap();
+    let settings = "state_dir = \"Build/Temp/autopilot\"\n";
+    fs::write(data.join("config.toml"), settings).unwrap();
+    let job = rig.create(serde_json::json!({}));
+    let state = rig.project.join("Build").join("Temp").join("autopilot");
+    assert!(
+        job.root().starts_with(state.join("jobs")),
+        "{:?}",
+        job.root()
+    );
+    assert!(job.load_job().unwrap().temp.starts_with(state.join("temp")));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    // The CLI finds the job from the project, and nothing was written in `.autopilot`.
+    assert!(rig.ok(&["status"]).contains(&job.id));
+    let left: Vec<PathBuf> = walk(&data);
+    assert_eq!(left, [data.join("config.toml")]);
+    assert_eq!(
+        fs::read_to_string(data.join("config.toml")).unwrap(),
+        settings
+    );
+    assert!(state.join(".gitignore").is_file() && state.join(".p4ignore").is_file());
+    // A job whose folder is deleted by hand is forgotten, also in this place.
+    fs::remove_dir_all(job.root()).unwrap();
+    rig.ok(&["clean"]);
+    assert!(Home::new(&rig.home).list_jobs().unwrap().is_empty());
+    assert!(!rig.ok(&["clean", "--dry-run"]).contains(&job.id));
+}
+
+fn a_standing_job_waits_without_sessions() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({
+        "standing": {}, "tasks": [], "id": "STANDING-1",
+        "limits": { "max_sessions": "unlimited", "max_hours": "unlimited", "max_no_progress": 1 }
+    }));
+    assert_eq!(job.id, "STANDING-1");
+    let saved = fs::read_to_string(job.job_file()).unwrap();
+    assert!(saved.contains("\"max_sessions\": \"unlimited\""), "{saved}");
+    assert!(
+        tasks(&job).is_empty(),
+        "no planning task for an empty queue"
+    );
+    rig.ok(&["start", &job.id]);
+    let idle = || {
+        let state = job.load_state().unwrap();
+        state.status == JobStatus::Waiting && state.current == "waiting for tasks"
+    };
+    wait_until("the empty queue", idle);
+    thread::sleep(Duration::from_secs(2));
+    assert!(rig.calls().is_empty(), "waiting started a session");
+
+    rig.script(&["fake done"]);
+    rig.ok(&[
+        "task",
+        "add",
+        "--title",
+        "later work",
+        "--id",
+        "ENGINE-REMOVE-01",
+        "--job",
+        &job.id,
+    ]);
+    wait_until("the task", || {
+        tasks(&job)
+            .first()
+            .is_some_and(|t| t.status == Status::Done)
+    });
+    wait_until("the wait again", idle);
+    rig.script(&["fake done"]);
+    rig.ok(&[
+        "task",
+        "order",
+        "now this",
+        "--id",
+        "ORDER-7",
+        "--acceptance",
+        "it works",
+        "--job",
+        &job.id,
+    ]);
+    wait_until("the order", || {
+        tasks(&job).iter().all(|t| t.status == Status::Done)
+    });
+    wait_until("the last wait", idle);
+    assert!(job.is_running());
+    // Two tasks, two sessions, and no review.
+    assert_eq!(
+        rig.calls(),
+        ["fake ENGINE-REMOVE-01 done", "fake ORDER-7 done"]
+    );
+    let prompt = fs::read_to_string(job.logs_dir().join("session-0002.md")).unwrap();
+    assert!(prompt.contains("it works"), "{prompt}");
+    // A taken id is refused.
+    let again = rig.autopilot(&[
+        "task", "add", "--title", "x", "--id", "order-7", "--job", &job.id,
+    ]);
+    assert!(!again.status.success());
+    rig.ok(&["stop", &job.id]);
+    assert_eq!(job.load_state().unwrap().status, JobStatus::Stopped);
+    // And so is a taken job id.
+    let plan = rig.home.join("plan.json");
+    let output = rig.autopilot(&["job", "create", "--from", plan.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exists already"));
+}
+
+fn a_large_queue_keeps_its_ids_and_its_prompts_stay_small() {
+    let rig = Rig::new();
+    let many: Vec<serde_json::Value> = (1..=150)
+        .map(|n| serde_json::json!({ "id": format!("ENGINE-REMOVE-{n:03}"), "title": "one item" }))
+        .collect();
+    let job = rig.create(serde_json::json!({ "tasks": many }));
+    let ids: Vec<String> = tasks(&job).iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids.len(), 150);
+    assert_eq!(ids[149], "ENGINE-REMOVE-150");
+    assert!(
+        rig.ok(&["task", "list", "--job", &job.id])
+            .contains("ENGINE-REMOVE-150")
+    );
+
+    // The prompt of one task, after 20 tasks are done and after 140.
+    let prompt_after = |done: usize| {
+        for id in &ids[..done] {
+            job.queue()
+                .update(id, |t| {
+                    t.status = Status::Done;
+                    t.result = "finished".into();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let next = &ids[done];
+        rig.script(&["fake nothing"]);
+        let mut saved = job.load_job().unwrap();
+        saved.limits.max_sessions = 1;
+        autopilot::store::write_json(&job.job_file(), &saved).unwrap();
+        rig.run(&job);
+        let number = job.load_state().unwrap().sessions;
+        let text =
+            fs::read_to_string(job.logs_dir().join(format!("session-{number:04}.md"))).unwrap();
+        assert!(text.contains(&format!("## Your task: {next}")), "{text}");
+        text.len()
+    };
+    let (early, late) = (prompt_after(20), prompt_after(140));
+    assert!(late < early + 100, "{early} then {late}");
+}
+
+fn rule_files_and_times_follow_the_phase() {
+    let rig = Rig::new();
+    rig.retry_after_a_second();
+    fs::write(
+        rig.project.join("work-rules.md"),
+        "Build before you report.\n",
+    )
+    .unwrap();
+    let job = rig.create(serde_json::json!({
+        "rules": ["For every phase."],
+        "phase_rules": {
+            "work": [{ "file": "work-rules.md" }],
+            "review": ["Only for reviews."]
+        },
+        "roles": { "work": { "session_minutes": 180 }, "default": { "session_minutes": 75 } },
+        "tasks": [{ "title": "a" }, { "title": "b" }]
+    }));
+    // The file changes between two sessions, which the second one sees.
+    rig.script(&["fake edit-rule-file", "fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let prompt =
+        |n: u32| fs::read_to_string(job.logs_dir().join(format!("session-{n:04}.md"))).unwrap();
+    let (first, second, review) = (prompt(1), prompt(2), prompt(3));
+    for text in [&first, &second, &review] {
+        assert!(text.contains("For every phase."));
+    }
+    assert!(first.contains("Build before you report.") && first.contains("about 180 minutes"));
+    assert!(second.contains("And test it."), "{second}");
+    assert!(review.contains("Only for reviews.") && review.contains("about 75 minutes"));
+    assert!(!review.contains("Build before you report.") && !first.contains("Only for reviews."));
+
+    // Without its rule file, no session starts.
+    fs::remove_file(rig.project.join("work-rules.md")).unwrap();
+    rig.ok(&["task", "order", "more", "--job", &job.id]);
+    let before = rig.calls().len();
+    rig.ok(&["start", &job.id]);
+    wait_until("the wait", || {
+        job.load_state()
+            .unwrap()
+            .current
+            .contains("a rule file is missing")
+    });
+    rig.ok(&["stop", &job.id]);
+    assert_eq!(rig.calls().len(), before);
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

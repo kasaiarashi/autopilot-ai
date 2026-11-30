@@ -35,11 +35,13 @@ fn at<'a>(shared: &'a Shared, place: &'a Place) -> At<'a> {
 pub fn unopened(shared: &Shared, place: &Place) -> Result<check::Changes> {
     let configured = &shared.config.perforce_scopes;
     let all = ["./...".to_string()];
-    let own = [
+    let mut own = vec![
         shared.job.project().join(store::DATA_FOLDER),
         shared.job.temp.clone(),
         shared.dir.root().to_path_buf(),
     ];
+    // The folder that holds every job, wherever it is.
+    own.extend(shared.dir.root().ancestors().nth(2).map(Path::to_path_buf));
     Scan {
         folder: &place.folder,
         scratch: &shared.job.temp,

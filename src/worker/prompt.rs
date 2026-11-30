@@ -10,8 +10,10 @@ const WORK: &str = include_str!("../../templates/work.md");
 const REVIEW: &str = include_str!("../../templates/review.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
 const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
-/// How many finished tasks a session sees.
+/// How many tasks of each kind a session sees. A prompt must not grow with a long queue.
 const DONE_SHOWN: usize = 10;
+const BLOCKED_SHOWN: usize = 10;
+const WAITING_SHOWN: usize = 30;
 
 pub struct Session<'a> {
     pub job: &'a Job,
@@ -31,6 +33,17 @@ pub struct Session<'a> {
     /// Where the session writes the description of that changelist.
     pub p4_description: &'a Path,
     pub policy: &'a Policy,
+    pub rules: &'a Rules,
+    /// How long the session may take.
+    pub minutes: u64,
+}
+
+/// The rules of one session, with the files they name read.
+#[derive(Debug, Default)]
+pub struct Rules {
+    pub lines: Vec<String>,
+    /// Each rule file with its name and content.
+    pub files: Vec<(String, String)>,
 }
 
 pub fn build(session: &Session) -> String {
@@ -48,7 +61,7 @@ pub fn build(session: &Session) -> String {
             .replace("{{notes}}", &dir.notes_file().display().to_string())
             .replace("{{status}}", &session.status_file.display().to_string())
             .replace("{{scratch}}", &job.temp.display().to_string())
-            .replace("{{minutes}}", &job.limits.session_minutes.to_string())
+            .replace("{{minutes}}", &session.minutes.to_string())
             .replace("{{task_id}}", task.map(|t| t.id.as_str()).unwrap_or(""))
             .replace("{{job_id}}", &job.id)
             .replace(
@@ -101,10 +114,13 @@ pub fn build(session: &Session) -> String {
             );
         }
     }
-    if !job.rules.is_empty() || !session.policy.rules.is_empty() {
+    if !session.rules.lines.is_empty() || !session.rules.files.is_empty() {
         text.push_str("\n### Rules of this job (they override the general rules)\n");
-        for rule in session.policy.rules.iter().chain(&job.rules) {
+        for rule in &session.rules.lines {
             let _ = writeln!(text, "- {rule}");
+        }
+        for (name, content) in &session.rules.files {
+            let _ = writeln!(text, "\n#### From {name}\n{}", content.trim());
         }
     }
     if !session.policy.protected.is_empty() {
@@ -186,16 +202,20 @@ pub fn build(session: &Session) -> String {
             one_line(&item.result)
         );
     }
+    let (mut blocked, mut waiting) = (0, 0);
     for item in session.tasks {
         match item.status {
             Status::Blocked => {
-                let _ = writeln!(
-                    text,
-                    "- BLOCKED {}: {} — {}",
-                    item.id,
-                    item.title,
-                    one_line(&item.result)
-                );
+                blocked += 1;
+                if blocked <= BLOCKED_SHOWN {
+                    let _ = writeln!(
+                        text,
+                        "- BLOCKED {}: {} — {}",
+                        item.id,
+                        item.title,
+                        one_line(&item.result)
+                    );
+                }
             }
             Status::Delivering => {
                 let _ = writeln!(
@@ -205,9 +225,20 @@ pub fn build(session: &Session) -> String {
                 );
             }
             Status::Open | Status::Active if task.is_none_or(|t| t.id != item.id) => {
-                let _ = writeln!(text, "- waiting {}: {}", item.id, item.title);
+                waiting += 1;
+                if waiting <= WAITING_SHOWN {
+                    let _ = writeln!(text, "- waiting {}: {}", item.id, item.title);
+                }
             }
             _ => {}
+        }
+    }
+    for (count, shown, kind) in [
+        (blocked, BLOCKED_SHOWN, "blocked"),
+        (waiting, WAITING_SHOWN, "waiting"),
+    ] {
+        if count > shown {
+            let _ = writeln!(text, "- {} more tasks are {kind}", count - shown);
         }
     }
     text

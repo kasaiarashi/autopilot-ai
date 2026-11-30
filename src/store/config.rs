@@ -20,6 +20,10 @@ pub struct Config {
     /// project folder. Each job gets its own folder in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temp_dir: Option<String>,
+    /// Where jobs, notes and logs are, instead of `.autopilot`. A relative path starts at the project
+    /// folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
     /// What sessions do in Perforce. Unset: `submit` when the project is in a Perforce workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub perforce: Option<Delivery>,

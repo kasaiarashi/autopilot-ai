@@ -6,7 +6,7 @@ use crate::perforce;
 use crate::say;
 use crate::store::{
     self, Config, Delivery, Home, Hooks, Job, JobDir, JobState, Kind, Limits, NewTask, OnLimit,
-    Project, Role, Roles, Worktree, lane_name,
+    PhaseRules, Project, Role, Roles, Rule, Standing, Worktree, lane_name,
 };
 use crate::ui;
 use crate::worker;
@@ -42,6 +42,12 @@ pub struct CreateArgs {
     /// Where the sessions keep temporary files. Default: .autopilot/temp in the project
     #[arg(long)]
     pub temp_dir: Option<PathBuf>,
+    /// Where jobs, notes and logs are kept, instead of .autopilot in the project
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// The id of the job. Default: the date and the title
+    #[arg(long)]
+    pub id: Option<String>,
     /// Keep the worktree when the job is complete (the branch is always kept)
     #[arg(long)]
     pub keep_worktree: bool,
@@ -75,9 +81,17 @@ struct PlanFile {
     #[serde(default)]
     temp_dir: Option<PathBuf>,
     #[serde(default)]
+    state_dir: Option<PathBuf>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     perforce: Option<Delivery>,
     #[serde(default)]
-    rules: Vec<String>,
+    rules: Vec<Rule>,
+    #[serde(default)]
+    phase_rules: PhaseRules,
+    #[serde(default)]
+    standing: Option<Standing>,
     #[serde(default)]
     limits: Limits,
     #[serde(default)]
@@ -122,6 +136,20 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     {
         bail!("every limit must be more than 0");
     }
+    let roles = &plan.roles;
+    if [&roles.default, &roles.plan, &roles.work, &roles.review]
+        .iter()
+        .any(|role| role.session_minutes == Some(0))
+    {
+        bail!("every limit must be more than 0");
+    }
+    if plan
+        .fallback
+        .iter()
+        .any(|role| role.session_minutes.is_some())
+    {
+        bail!("`session_minutes` belongs in `roles`, not in `fallback`");
+    }
 
     if args.agent.is_some() {
         plan.agent = args.agent;
@@ -148,7 +176,8 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     }
 
     let mut tasks = plan.tasks;
-    if tasks.is_empty() {
+    // A standing job may start with nothing to do.
+    if tasks.is_empty() && plan.standing.is_none() {
         tasks.push(NewTask {
             title: "Plan the work".into(),
             kind: Kind::Plan,
@@ -167,12 +196,23 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     }
     let use_worktree = args.worktree || plan.worktree || parallel;
     // The command line wins over the plan, which wins over the settings. Without any, the workspace tells.
+    // The command line wins over the plan, which wins over the settings.
+    let chosen = |argument: Option<PathBuf>, plan: Option<PathBuf>, setting: &Option<String>| {
+        argument
+            .or(plan)
+            .or_else(|| setting.clone().map(PathBuf::from))
+            .map(|chosen| project.resolve(&chosen))
+    };
+    let state_dir = chosen(args.state_dir, plan.state_dir.take(), &config.state_dir);
+    let temp_base = chosen(args.temp_dir, plan.temp_dir.take(), &config.temp_dir)
+        .or_else(|| state_dir.as_ref().map(|state| state.join("temp")))
+        .unwrap_or_else(|| project.temp_dir());
     let perforce = args
         .perforce
         .or(plan.perforce)
         .or(config.perforce)
         .unwrap_or_else(|| {
-            if perforce::is_workspace(&workdir, &project.temp_dir()) {
+            if perforce::is_workspace(&workdir, &temp_base) {
                 Delivery::Submit
             } else {
                 Delivery::Off
@@ -192,15 +232,32 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         );
     }
 
-    project.ensure(home)?;
-    let dir = home.new_job(&project, &job_name(&plan.title))?;
+    let jobs = match &state_dir {
+        Some(state) => {
+            Project::ensure_state(state)?;
+            state.join("jobs")
+        }
+        None => {
+            project.ensure(home)?;
+            project.jobs_dir()
+        }
+    };
+    let dir = match args.id.or(plan.id.take()) {
+        Some(id) => {
+            let valid = !id.is_empty()
+                && id.len() <= 64
+                && !id.starts_with('.')
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+            if !valid {
+                bail!("job id '{id}' may hold only letters, digits, '-', '_' and '.', up to 64");
+            }
+            home.new_job(&jobs, &id, true)?
+        }
+        None => home.new_job(&jobs, &job_name(&plan.title), false)?,
+    };
     let id = dir.id.clone();
-    // The command line wins over the plan, which wins over the settings.
-    let temp_base = args
-        .temp_dir
-        .or(plan.temp_dir)
-        .or_else(|| config.temp_dir.clone().map(PathBuf::from))
-        .map_or_else(|| project.temp_dir(), |chosen| project.resolve(&chosen));
     let mut job = Job {
         id,
         title: plan.title.trim().to_string(),
@@ -216,6 +273,8 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         roles: plan.roles,
         fallback: plan.fallback,
         rules: plan.rules,
+        phase_rules: plan.phase_rules,
+        standing: plan.standing,
         limits: plan.limits,
         hooks: plan.hooks,
         verify: plan.verify.filter(|v| !v.trim().is_empty()),

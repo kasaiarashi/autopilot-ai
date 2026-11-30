@@ -168,11 +168,13 @@ impl Project {
         let mut table: toml::Table = text
             .parse()
             .map_err(|_| anyhow::anyhow!("{} is not valid TOML", path.display()))?;
-        let name = key.replace('-', "_");
+        let name = match key {
+            "notify-command" => "command".to_string(),
+            _ => key.replace('-', "_"),
+        };
         let section = match key {
-            "heartbeat-minutes" | "teams-webhook" | "slack-webhook" | "ntfy-url" | "ntfy-token" => {
-                Some("notify")
-            }
+            "heartbeat-minutes" | "teams-webhook" | "slack-webhook" | "ntfy-url" | "ntfy-token"
+            | "notify-command" | "picture-dir" => Some("notify"),
             "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" => Some("cleanup"),
             _ => None,
         };

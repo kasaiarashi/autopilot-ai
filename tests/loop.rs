@@ -18,6 +18,10 @@ const WAIT: Duration = Duration::from_secs(60);
 const SURVIVOR_DELAY: Duration = Duration::from_secs(5);
 
 fn main() {
+    if let Some(folder) = std::env::var_os("FAKE_PRIORITY") {
+        watch_own_priority(Path::new(&folder));
+        return;
+    }
     if let Some(marker) = std::env::var_os("FAKE_SURVIVOR") {
         thread::sleep(SURVIVOR_DELAY);
         fs::write(marker, "the process tree was not ended").unwrap();
@@ -139,6 +143,18 @@ fn main() {
             a_started_worktree_job_cleans_up_and_restarts,
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
+        (
+            "a_notify_command_gets_every_note",
+            a_notify_command_gets_every_note,
+        ),
+        (
+            "only_a_lost_worker_starts_at_logon",
+            only_a_lost_worker_starts_at_logon,
+        ),
+        (
+            "low_priority_reaches_a_grandchild",
+            low_priority_reaches_a_grandchild,
+        ),
         (
             "another_queue_can_be_imported",
             another_queue_can_be_imported,
@@ -553,6 +569,16 @@ fn fake_agent(arguments: &[String]) -> i32 {
             if let Ok(child) = child.as_mut() {
                 let _ = child.wait();
             }
+        }
+        // A grandchild that reports its own priority, until the test has seen what it needs.
+        "priority" => {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("Read the file nothing")
+                .env("FAKE_PRIORITY", &home)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            report(&["task", "done", &task, "--result", "seen"]);
         }
         "wait-for-pause" => {
             let go = home.join("go");
@@ -2725,6 +2751,132 @@ fn another_queue_can_be_imported() {
     wait_until("the first session", || !rig.calls().is_empty());
     rig.ok(&["stop", &job.id]);
     assert_eq!(rig.calls()[0], "fake T1 done");
+}
+
+/// Writes `seen-low` when this process has both low priorities, then `seen-normal` when it has the
+/// normal ones again.
+fn watch_own_priority(folder: &Path) {
+    let began = Instant::now();
+    let mut low_seen = false;
+    while began.elapsed() < WAIT {
+        let (cpu, gpu) = own_priority();
+        if !low_seen && cpu == "below normal" && gpu == 0 {
+            low_seen = true;
+            fs::write(folder.join("seen-low"), "x").unwrap();
+        }
+        if low_seen && cpu == "normal" && gpu == 2 {
+            fs::write(folder.join("seen-normal"), "x").unwrap();
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
+fn own_priority() -> (&'static str, i32) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+    };
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTGetProcessSchedulingPriorityClass(process: HANDLE, class: *mut i32) -> i32;
+    }
+    // SAFETY: the handle of the current process needs no closing, and `gpu` outlives the call.
+    unsafe {
+        let mut gpu = -1;
+        D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut gpu);
+        let cpu = match GetPriorityClass(GetCurrentProcess()) {
+            BELOW_NORMAL_PRIORITY_CLASS => "below normal",
+            NORMAL_PRIORITY_CLASS => "normal",
+            _ => "other",
+        };
+        (cpu, gpu)
+    }
+}
+
+#[cfg(not(windows))]
+fn own_priority() -> (&'static str, i32) {
+    ("other", -1)
+}
+
+fn low_priority_reaches_a_grandchild() {
+    if !cfg!(windows) {
+        return;
+    }
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake priority", "fake complete"]);
+    rig.ok(&["priority", "low", &job.id]);
+    rig.ok(&["start", &job.id]);
+    let began = Instant::now();
+    wait_until("the low priority", || rig.home.join("seen-low").exists());
+    assert!(began.elapsed() < Duration::from_secs(20));
+    rig.ok(&["priority", "normal", &job.id]);
+    wait_until("the normal priority", || {
+        rig.home.join("seen-normal").exists()
+    });
+    wait_until("the end", || !job.is_running());
+}
+
+fn a_notify_command_gets_every_note() {
+    let command = if cfg!(windows) {
+        "type \"%AUTOPILOT_NOTE_FILE%\" >> notes-got.txt & exit 1"
+    } else {
+        "cat \"$AUTOPILOT_NOTE_FILE\" >> notes-got.txt; exit 1"
+    };
+    // The command fails every time, which must not matter to the job.
+    let rig = Rig::with_config(&format!("[notify]\ncommand = '''{command}'''\n"));
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let got = fs::read_to_string(rig.project.join("notes-got.txt")).unwrap();
+    for event in ["started", "task T1 done", "completed"] {
+        assert!(got.contains(event), "no '{event}' note in {got}");
+    }
+    let prompt = fs::read_to_string(job.logs_dir().join("session-0001.md")).unwrap();
+    assert!(prompt.contains("## Proof pictures"), "{prompt}");
+    // A project's file cannot choose the command.
+    rig.ok(&["init"]);
+    fs::write(
+        rig.project.join(".autopilot").join("config.toml"),
+        "[notify]\ncommand = \"evil\"\n",
+    )
+    .unwrap();
+    let output = rig.autopilot(&["start", &job.id]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("only in your own config"));
+}
+
+fn only_a_lost_worker_starts_at_logon() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({}));
+    let home = rig.home.display().to_string();
+    let logon = || rig.ok(&["logon", &job.id, "--home", &home, "--now"]);
+    // Never started: nothing to bring back.
+    logon();
+    assert!(!job.is_running());
+    rig.script(&["fake slow"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the session", || !rig.calls().is_empty());
+    kill(fs::read_to_string(job.pid_file()).unwrap().trim());
+    wait_until("the end of the worker", || !job.is_running());
+    rig.script(&["fake slow"]);
+    logon();
+    wait_until("the worker again", || job.is_running());
+    wait_until("its session", || rig.calls().len() == 2);
+    // Stopped by the user: a logon leaves it.
+    rig.ok(&["stop", &job.id]);
+    logon();
+    assert!(!job.is_running());
+    // A stop of a worker that is gone counts too.
+    rig.script(&["fake slow"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the session", || rig.calls().len() == 3);
+    kill(fs::read_to_string(job.pid_file()).unwrap().trim());
+    wait_until("the end of the worker", || !job.is_running());
+    rig.ok(&["stop", &job.id]);
+    logon();
+    assert!(!job.is_running());
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

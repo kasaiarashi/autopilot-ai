@@ -306,6 +306,22 @@ autopilot notify test
 
 Notes contain task titles, results and short error output. Do not point them at a channel that must not see these. On the public ntfy server, anyone who knows a topic name can read it.
 
+## Your own notify command and pictures
+
+```sh
+autopilot config set notify-command "python tools/send.py"   # your own settings only
+autopilot notify test
+```
+
+The command runs for every note, in the project folder, with `AUTOPILOT_NOTE_FILE` naming a JSON file: `level`, `title`, `lines`, `pictures` (copies of new PNG files) and `picture_folder` (the folder that holds just those). It has 120 seconds. A failure is logged and never stops the worker.
+
+Sessions are told to save proof pictures in `pictures` in the job's temp folder, or in `picture_dir` (`[notify]`; a project may name only a folder inside it). Pictures go at most every `picture_hours` (4) hours, the newest `max_pictures` (2); older new ones are passed over. A picture counts as sent only when the command exits with 0, so one that a failing command did send can come again.
+
+## Priority and startup (Windows)
+
+- `autopilot priority low` runs everything the worker starts at below-normal CPU priority and the idle GPU class, applied again every 5 seconds; `priority normal` restores it, also while the worker runs. `config set low-priority true` makes it the default. A process that leaves the worker's process tree is not covered.
+- `autopilot autostart [job]` adds an entry to your own `Run` registry key (no administrator needed). At logon, the worker starts again if it was running or waiting when the computer stopped. A job that you stopped or paused, or that ended, is not started. `autostart --remove` takes the entry out.
+
 ## Files and settings
 
 A project's data is in the project:

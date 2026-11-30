@@ -1,5 +1,6 @@
 //! The command line.
 
+mod autostart;
 mod create;
 mod import;
 mod view;
@@ -81,6 +82,32 @@ enum Command {
     Pause(ControlArgs),
     /// Cancel a pause, or start a stopped job again
     Resume(JobArg),
+    /// Start a job's worker again when you log on to Windows
+    Autostart {
+        #[command(flatten)]
+        job: JobArg,
+        /// Remove the startup entry
+        #[arg(long)]
+        remove: bool,
+    },
+    /// What the startup entry runs
+    #[command(hide = true)]
+    Logon {
+        job: String,
+        #[arg(long)]
+        home: PathBuf,
+        /// Do not wait for the rest of the logon
+        #[arg(long)]
+        now: bool,
+    },
+    /// Run a worker's processes at low CPU and GPU priority, or at normal priority again (Windows)
+    Priority {
+        /// low or normal
+        #[arg(value_parser = ["low", "normal"])]
+        level: String,
+        #[command(flatten)]
+        job: JobArg,
+    },
     /// Show how far a job is
     Status(StatusArgs),
     /// Show the worker log
@@ -184,7 +211,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, perforce, temp-dir, state-dir, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
+    /// fallback-agents, perforce, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -491,6 +518,34 @@ pub fn run() -> Result<()> {
         Command::Stop(args) => control(&home, args, stop),
         Command::Pause(args) => control(&home, args, pause),
         Command::Resume(args) => resume(&home, &resolve_job(&home, args.job)?),
+        Command::Autostart { job, remove } => {
+            refuse_inside_session("change what starts with Windows")?;
+            autostart::autostart(&home, &resolve_job(&home, job.job)?.id, remove)
+        }
+        Command::Logon { job, home, now } => {
+            let home = Home::new(home);
+            if !now {
+                autostart::wait_after_logon();
+            }
+            let dir = home.open_job(&job)?;
+            if autostart::was_lost(&dir)? {
+                start(&home, &dir)?;
+            }
+            Ok(())
+        }
+        Command::Priority { level, job } => {
+            refuse_inside_session("change the priority")?;
+            if !crate::worker::priority::SUPPORTED {
+                bail!("low priority is supported on Windows only");
+            }
+            let dir = resolve_job(&home, job.job)?;
+            store::write_atomic(&dir.priority_file(), &format!("{level}\n"))?;
+            say!(
+                "{}",
+                ui::ok(format!("Job {} runs at {level} priority.", dir.id))
+            );
+            Ok(())
+        }
         Command::Status(args) => status(&home, args),
         Command::Logs(args) => {
             view::logs(&resolve_job(&home, args.job.job)?, args.lines, args.follow)
@@ -747,6 +802,14 @@ fn run_foreground(home: &Home, dir: &JobDir) -> Result<()> {
 
 fn stop(dir: &JobDir) -> Result<()> {
     refuse_inside_session("stop a worker")?;
+    if autostart::was_lost(dir)? {
+        let mut state = dir.load_state()?;
+        state.status = JobStatus::Stopped;
+        state.current.clear();
+        state.running.clear();
+        state.updated = store::now();
+        dir.save_state(&state)?;
+    }
     if !dir.is_running() {
         say!("No worker runs for job {}.", dir.id);
         return Ok(());
@@ -1246,6 +1309,15 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
         }
         "ntfy-token" => config.notify.ntfy_token = value,
         "temp-dir" => config.temp_dir = value,
+        "notify-command" => config.notify.command = value,
+        "picture-dir" => config.notify.picture_dir = value,
+        "low-priority" => {
+            config.low_priority = match value.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => bail!("low-priority is true or false"),
+            }
+        }
         "state-dir" => config.state_dir = value,
         "perforce" => {
             config.perforce = match value.as_deref() {
@@ -1460,17 +1532,34 @@ fn doctor(home: &Home) -> Result<()> {
 }
 
 fn notify_test(home: &Home) -> Result<()> {
-    let notifier = Notifier::from_config(&current_config(home)?);
-    if !notifier.is_configured() {
+    let config = current_config(home)?;
+    let notifier = Notifier::from_config(&config);
+    if !notifier.is_configured() && config.notify.command.is_none() {
         bail!(
             "no channel is set (`autopilot config set teams-webhook -`, `slack-webhook -` or `ntfy-url -`)"
         );
     }
-    let results = notifier.send(&Note {
+    let note = Note {
         level: Level::Info,
         title: "autopilot test note".into(),
         lines: vec!["Notes reach this channel.".into()],
-    });
+    };
+    if config.notify.command.is_some() {
+        let scratch = home.root().join("notify-test");
+        std::fs::create_dir_all(&scratch)?;
+        crate::notify_command::send(
+            &crate::notify_command::Call {
+                config: &config.notify,
+                folder: &std::env::current_dir()?,
+                scratch: &scratch,
+                pictures: None,
+                sent: &scratch.join("sent.json"),
+            },
+            &note,
+        )?;
+        say!("{}", ui::ok("command: accepted"));
+    }
+    let results = notifier.send(&note);
     let mut failed = false;
     for (channel, result) in results {
         match result {

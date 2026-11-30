@@ -34,6 +34,8 @@ pub struct Session<'a> {
     pub p4_description: &'a Path,
     pub policy: &'a Policy,
     pub rules: &'a Rules,
+    /// Where proof pictures go, when the user gets them.
+    pub pictures: Option<&'a Path>,
     /// How long the session may take.
     pub minutes: u64,
 }
@@ -177,6 +179,14 @@ pub fn build(session: &Session) -> String {
             text.push_str(&fill(P4_COMMON));
             text.push_str(&fill(P4_REPORT));
         }
+    }
+
+    if let Some(folder) = session.pictures.filter(|_| task.is_some()) {
+        let _ = write!(
+            text,
+            "\n## Proof pictures\nThe user gets the newest pictures with progress notes. When your task has a result that can be seen, save at most 2 PNG files that show it in `{}`, named `<time>-<task>-<what>.png`. Put no secrets or personal data in a picture.\n",
+            folder.display()
+        );
     }
 
     if !session.note.is_empty() {

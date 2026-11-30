@@ -232,6 +232,9 @@ impl JobDir {
     pub fn pause_file(&self) -> PathBuf {
         self.root.join("PAUSE")
     }
+    pub fn priority_file(&self) -> PathBuf {
+        self.root.join("PRIORITY")
+    }
     pub fn pid_file(&self) -> PathBuf {
         self.root.join("worker.pid")
     }

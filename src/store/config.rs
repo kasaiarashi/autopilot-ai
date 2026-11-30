@@ -42,6 +42,8 @@ pub struct Config {
     pub policy: Policy,
     pub cleanup: CleanupConfig,
     pub worker: WorkerTiming,
+    /// Run everything that a worker starts at low CPU and GPU priority (Windows).
+    pub low_priority: bool,
     /// Changes to built-in agents, and user-defined agents.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
@@ -61,6 +63,17 @@ pub struct NotifyConfig {
     pub ntfy_token: Option<String>,
     /// Minutes between "still working" notes. 0 turns them off.
     pub heartbeat_minutes: u64,
+    /// A command of your own that sends each note. It reads the file that `AUTOPILOT_NOTE_FILE` names.
+    /// Only your own settings may set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Where sessions put proof pictures for the command, from the project folder. Unset: `pictures` in
+    /// the job's temp folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture_dir: Option<String>,
+    /// Pictures go out at most this often.
+    pub picture_hours: u64,
+    pub max_pictures: u32,
 }
 
 impl Default for NotifyConfig {
@@ -71,6 +84,10 @@ impl Default for NotifyConfig {
             ntfy_url: None,
             ntfy_token: None,
             heartbeat_minutes: 30,
+            command: None,
+            picture_dir: None,
+            picture_hours: 4,
+            max_pictures: 2,
         }
     }
 }
@@ -173,7 +190,13 @@ impl Config {
 
 /// What only the user's own file may set. A project file can arrive with a cloned repository: it must not
 /// choose programs to run, or send notes to a stranger.
-const USER_ONLY_NOTIFY: [&str; 4] = ["teams_webhook", "slack_webhook", "ntfy_url", "ntfy_token"];
+const USER_ONLY_NOTIFY: [&str; 5] = [
+    "teams_webhook",
+    "slack_webhook",
+    "ntfy_url",
+    "ntfy_token",
+    "command",
+];
 
 fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
     let secret = table
@@ -184,6 +207,24 @@ fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
                 .iter()
                 .find(|key| notify.contains_key(**key))
         });
+    // A folder of pictures that a project names stays in the project: pictures leave this computer.
+    let pictures = table
+        .get("notify")
+        .and_then(|notify| notify.get("picture_dir"))
+        .and_then(toml::Value::as_str);
+    if let Some(folder) = pictures {
+        let folder = Path::new(folder);
+        let outside = folder.is_absolute()
+            || folder
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)));
+        if outside {
+            bail!(
+                "{}: `notify.picture_dir` of a project must be a folder inside it",
+                path.display()
+            );
+        }
+    }
     let found = if table.contains_key("agents") {
         Some("agents".to_string())
     } else {

@@ -6,6 +6,7 @@ pub mod cli;
 pub mod git;
 pub mod integrate;
 pub mod notify;
+pub mod notify_command;
 pub mod perforce;
 pub mod store;
 pub mod ui;

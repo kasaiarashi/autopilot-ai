@@ -6,6 +6,7 @@ pub mod detach;
 pub mod guard;
 mod lanes;
 pub mod limit;
+pub mod priority;
 pub mod process;
 mod prompt;
 mod session;
@@ -143,6 +144,9 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         Err(error) => worker.shared.log(&format!("cleanup failed: {error:#}")),
     }
 
+    // Ends with this function, after the last session.
+    let _priority =
+        priority::Watcher::start(dir.priority_file(), worker.shared.config.low_priority);
     let finish = match worker.main_loop() {
         Ok(finish) => finish,
         Err(error) => Finish::new(JobStatus::Failed, format!("worker error: {error:#}")),

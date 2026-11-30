@@ -10,6 +10,7 @@ use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
 use crate::git;
 use crate::notify::{Level, Note, Notifier};
+use crate::notify_command;
 use crate::perforce::submit::At;
 use crate::perforce::{self, hook, submit};
 use crate::store::{
@@ -74,6 +75,7 @@ pub struct Shared {
     /// Ends the running sessions when the worker itself fails.
     pub cancel: AtomicBool,
     log: Mutex<()>,
+    notes: Mutex<()>,
     /// git commands of two lanes must not run at the same moment: they share one repository.
     pub git: Mutex<()>,
 }
@@ -88,6 +90,7 @@ impl Shared {
             config,
             cancel: AtomicBool::new(false),
             log: Mutex::new(()),
+            notes: Mutex::new(()),
             git: Mutex::new(()),
         }
     }
@@ -117,6 +120,38 @@ impl Shared {
                 self.log(&format!("{} note not sent: {error}", channel.name()));
             }
         }
+        if let Err(error) = self.notify_by_command(&note) {
+            self.log(&format!("note not sent: {error:#}"));
+        }
+    }
+
+    /// Where sessions put proof pictures. `None` when no notify command takes them.
+    pub fn picture_dir(&self) -> Option<PathBuf> {
+        let notify = &self.config.notify;
+        notify.command.as_ref()?;
+        Some(match &notify.picture_dir {
+            Some(folder) => self.job.project().join(folder),
+            None => self.job.temp.join("pictures"),
+        })
+    }
+
+    fn notify_by_command(&self, note: &Note) -> Result<()> {
+        // One at a time: two sessions can end at the same moment.
+        let _guard = self.notes.lock();
+        let scratch = self.job.temp.join("notify");
+        fs::create_dir_all(&scratch)?;
+        let pictures = self.picture_dir();
+        notify_command::send(
+            &notify_command::Call {
+                config: &self.config.notify,
+                folder: self.job.project(),
+                scratch: &scratch,
+                pictures: pictures.as_deref(),
+                sent: &self.dir.root().join("pictures-sent.json"),
+            },
+            note,
+        )?;
+        Ok(())
     }
 
     pub fn notify_blocked(&self, task: &Task) {
@@ -775,6 +810,7 @@ fn agent_session(
                 .unwrap_or_default(),
             policy: &shared.config.policy,
             rules: &rules,
+            pictures: shared.picture_dir().as_deref(),
             minutes: shared.minutes(spec.phase),
         }),
     )?;

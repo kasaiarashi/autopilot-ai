@@ -2663,7 +2663,8 @@ fn another_queue_can_be_imported() {
     let rig = Rig::new();
     let job = rig.create(serde_json::json!({ "standing": {}, "tasks": [] }));
     let item = |id: &str, status: &str, owner: bool| {
-        serde_json::json!({ "id": id, "title": format!("title {id}"), "kind": "implement",
+        serde_json::json!({ "id": id, "title": format!("title
+  {id}"), "kind": "implement",
             "status": status, "owner": owner, "acceptance": "works", "result": "why", "command": [] })
     };
     let mut items = vec![
@@ -2677,7 +2678,7 @@ fn another_queue_can_be_imported() {
     ];
     items.push(
         serde_json::json!({ "id": "PACK", "title": "package", "kind": "command",
-        "status": "open", "owner": false, "command": ["package", "--out", "a folder"] }),
+        "status": "open", "owner": false, "command": ["package", "--out", "a folder"], "acceptance": null, "result": null }),
     );
     let file = rig.home.join("queue.json");
     fs::write(&file, serde_json::json!({ "items": items }).to_string()).unwrap();
@@ -2707,6 +2708,7 @@ fn another_queue_can_be_imported() {
         ]
     );
     assert!(all.iter().all(|t| !t.priority));
+    assert_eq!(all[1].title, "title NOW");
     assert_eq!(
         all[6].command.as_deref(),
         Some("tool package --out \"a folder\"")

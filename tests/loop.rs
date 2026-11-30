@@ -460,6 +460,9 @@ impl Rig {
         let project = root.path().join("my project");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&project).unwrap();
+        // macOS temporary folders sit behind a symbolic link, and a process reports the resolved path.
+        #[cfg(unix)]
+        let project = fs::canonicalize(project).unwrap();
         let me = std::env::current_exe()
             .unwrap()
             .display()

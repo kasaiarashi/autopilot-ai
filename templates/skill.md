@@ -31,6 +31,8 @@ An empty request: ask what the user wants done.
 ### 1. Understand
 Look at the project far enough to write precise tasks: its instruction files, layout, build and test commands, and the code that the request touches. Run `autopilot status` to see whether a job already runs in this folder.
 
+**Project safeguards:** read `.autopilot/config.toml`. A `[policy]` there already gives every job its rules, protected files, review and delivery, so do not repeat or work around them in the plan. If `autopilot` says the policy needs trust, show it to the user and ask them to run `autopilot trust` themselves. Never run it for them.
+
 **Perforce:** check whether the project is in a Perforce workspace (`p4 info`, a `.p4config` file, read-only files). Perforce jobs work in place. Ask the user whether sessions should `submit` each verified task (the default there) or only fill a `changelist` and leave it pending, and set `"perforce"` in the plan to their choice (`"off"` to keep Perforce out of it). Put the project's rules for changelist descriptions into `rules`. Give every task that changes files a `verify` command where one can exist: it is what stands between a session and a bad submit. Do not use lanes or `--worktree` for a Perforce job.
 
 Then ask the user about what you cannot find out yourself and what would change the work: the scope, what "done" means, anything that must not change, whether sessions may commit. Ask everything now. Nobody can answer questions once the worker runs.

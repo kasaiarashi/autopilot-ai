@@ -1,6 +1,6 @@
 //! The instructions of one session. They are written to a file; the agent's command line only names it.
 
-use crate::store::{Delivery, Job, JobDir, Kind, Status, Task};
+use crate::store::{Delivery, Job, JobDir, Kind, Policy, Status, Task};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -29,6 +29,7 @@ pub struct Session<'a> {
     pub p4_baseline: &'a Path,
     /// The changelist of the task.
     pub p4_changelist: Option<u32>,
+    pub policy: &'a Policy,
 }
 
 pub fn build(session: &Session) -> String {
@@ -87,11 +88,20 @@ pub fn build(session: &Session) -> String {
             );
         }
     }
-    if !job.rules.is_empty() {
+    if !job.rules.is_empty() || !session.policy.rules.is_empty() {
         text.push_str("\n### Rules of this job (they override the general rules)\n");
-        for rule in &job.rules {
+        for rule in session.policy.rules.iter().chain(&job.rules) {
             let _ = writeln!(text, "- {rule}");
         }
+    }
+    if !session.policy.protected.is_empty() {
+        text.push_str("\n### Protected files\nOnly a person changes these. The worker checks after every session and does not accept a task that changed one. If your task needs such a change, block it and say which.\n");
+        for glob in &session.policy.protected {
+            let _ = writeln!(text, "- {glob}");
+        }
+    }
+    if session.policy.hooks.deliver.is_some() && task.is_some() {
+        text.push_str("\n### Delivery\nThe worker delivers your changes itself after your report, once the checks pass. Do not commit or push.\n");
     }
 
     if let Some(task) = task {

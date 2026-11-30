@@ -2,6 +2,7 @@
 //! limit. Tasks of one lane run one after another; different lanes run at the same time.
 
 pub mod detach;
+pub mod guard;
 mod lanes;
 pub mod limit;
 pub mod process;
@@ -12,6 +13,7 @@ pub mod transcript;
 use crate::agents;
 use crate::cleanup;
 use crate::notify::Level;
+use crate::store::ReviewGate;
 use crate::store::{
     self, AgentLimit, Config, Home, Job, JobDir, JobState, JobStatus, Kind, NewTask, OnLimit,
     Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting, ready,
@@ -57,6 +59,7 @@ enum Choice {
 pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     let job = dir.load_job()?;
     let project = Project::new(job.project());
+    store::require_trust(home, &project)?;
     let config = Config::for_project(home, &project)?;
     let Some(_job_lock) = store::try_lock(&dir.worker_lock())? else {
         bail!("a worker already runs job {}", job.id);
@@ -356,7 +359,12 @@ impl Worker {
         });
         let current = self.current();
         self.set_status(JobStatus::Running, &current)?;
+        let reviewer = match (&shared.config.policy.review, &task) {
+            (Some(gate), Some(_)) => self.reviewer(gate)?,
+            _ => None,
+        };
         let spec = Spec {
+            reviewer,
             place: Place {
                 number,
                 lane,
@@ -384,6 +392,25 @@ impl Worker {
             let _ = sender.send(outcome);
         });
         Ok(())
+    }
+
+    /// The agent that reviews changes: the one of the policy, else the one of the review phase.
+    fn reviewer(&self, gate: &ReviewGate) -> Result<Option<Chosen>> {
+        let Some(name) = &gate.agent else {
+            return Ok(match self.choose_agent(Phase::Review, None)? {
+                Choice::Ready(chosen) => Some(*chosen),
+                Choice::Limited(_) => None,
+            });
+        };
+        let agent = agents::find(&self.shared.config, name)?;
+        let program = agent
+            .program()
+            .with_context(|| format!("the review agent {name} is not on PATH"))?;
+        Ok(Some(Chosen {
+            agent,
+            program,
+            model: gate.model.clone(),
+        }))
     }
 
     fn current(&self) -> String {

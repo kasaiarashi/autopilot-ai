@@ -155,6 +155,33 @@ Safeguards:
 
 Lanes and `--worktree` use git worktrees, so Perforce jobs cannot use them. Log in with `p4 login` before you start; sessions never try to log in.
 
+## Safeguards
+
+A project can hold every job to its own rules with a `[policy]` in `.autopilot/config.toml`:
+
+```toml
+[policy]
+rules = ["Do not commit."]                      # told to every session
+protected = ["AGENTS.md", "docs/rules/**"]      # only a person changes these
+env_remove = ["P4*"]                            # taken from every session and command
+[policy.env]
+P4PORT = "invalid.invalid:1"                    # given to every session and command
+[policy.review]
+paths = ["server/**"]                           # a change here needs a second agent's approval
+prompt = "tools/review.md"                      # what the reviewer rejects
+agent = "cursor"                                # default: the review agent
+[policy.hooks]
+before_session = "..."
+deliver = "python tools/deliver.py"             # for example: commit and push
+```
+
+- **A policy counts only after `autopilot trust`**, run by you in the project. It can run commands, so a new or changed policy stops the worker until you trust it. Sessions cannot trust one.
+- **Protected files** are checked after every session, planning and review sessions too. A task that changed one is not accepted; a review session that changed one ends the job.
+- **Review:** after the task's `verify`, a fresh agent gets the difference and must run `autopilot review approve`. No verdict, a rejection, or files that change during the review mean the task is not accepted.
+- **Delivery:** `deliver` runs after verify and review. If it fails, the task is not done and the next session gets its output. It finds the task and its files in `$AUTOPILOT_TEMP/deliver-$AUTOPILOT_TASK.json` (`files`, `excluded`, `base`, `title`, `result`). Files that were already modified before the task's first session are listed as `excluded`.
+
+`protected`, `review` and `deliver` need a git repository. These checks stop mistakes; they are not a sandbox. An agent with full permissions can run any command.
+
 ## Commands
 
 | Command | Purpose |

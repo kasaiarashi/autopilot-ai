@@ -126,6 +126,19 @@ fn main() {
             "a_started_worktree_job_cleans_up_and_restarts",
             a_started_worktree_job_cleans_up_and_restarts,
         ),
+        ("a_policy_needs_trust", a_policy_needs_trust),
+        (
+            "the_policy_shapes_the_environment",
+            the_policy_shapes_the_environment,
+        ),
+        (
+            "protected_files_cannot_be_changed",
+            protected_files_cannot_be_changed,
+        ),
+        (
+            "review_and_delivery_gate_a_task",
+            review_and_delivery_gate_a_task,
+        ),
     ];
     let filter = arguments.iter().find(|a| !a.starts_with('-'));
     let mut failed = Vec::new();
@@ -320,6 +333,40 @@ fn fake_agent(arguments: &[String]) -> i32 {
             ]);
         }
         "p4-nothing" => report(&["task", "done", &task, "--result", "nothing", "--no-changes"]),
+        "see-env" => {
+            assert!(std::env::var("GATE_TEST_BLOCKED").is_err(), "not removed");
+            assert_eq!(std::env::var("GATE_TEST_SET").unwrap(), "yes");
+            report(&["task", "done", &task, "--result", "seen"]);
+        }
+        "edit-code" => {
+            fs::create_dir_all("src").unwrap();
+            append(Path::new("src/code.txt"), &format!("work of {task}"));
+            report(&["task", "done", &task, "--result", "edited"]);
+        }
+        "edit-rules" => {
+            append(Path::new("RULES.md"), "a weaker rule");
+            fs::create_dir_all("src").unwrap();
+            append(Path::new("src/code.txt"), "work");
+            report(&["task", "done", &task, "--result", "edited"]);
+        }
+        "restore-rules" => {
+            assert!(prompt.contains("protected files: RULES.md"), "{prompt}");
+            git(&folder, &["checkout", "-q", "--", "RULES.md"]);
+            report(&["task", "done", &task, "--result", "restored"]);
+        }
+        "meddle" => append(Path::new("RULES.md"), "changed in a review"),
+        "approve" | "reject" => {
+            assert!(prompt.contains("independent reviewer"), "{prompt}");
+            assert!(prompt.contains("check the tests"), "the project's text");
+            let diff = prompt
+                .split('`')
+                .find(|part| part.ends_with(".diff"))
+                .expect("the prompt names the difference");
+            let diff = fs::read_to_string(diff).unwrap();
+            assert!(diff.contains("+work of T1"), "{diff}");
+            // A reviewer cannot report the task itself.
+            report(&["review", behaviour, "--findings", "looked at it"]);
+        }
         "report-other" => {
             let program = std::env::var("AUTOPILOT_BIN").unwrap();
             let status = Command::new(program)
@@ -1363,6 +1410,123 @@ fn a_started_worktree_job_cleans_up_and_restarts() {
         !job.is_running() && job.load_state().unwrap().status == JobStatus::Completed
     });
     assert!(!tree.root.exists());
+}
+
+/// A repository with a rules file, and the policy in the project's settings.
+fn with_policy(policy: &str) -> Rig {
+    let rig = Rig::new().with_git();
+    fs::write(rig.project.join("RULES.md"), "the rules\n").unwrap();
+    fs::write(rig.project.join("review.md"), "check the tests\n").unwrap();
+    git(&rig.project, &["add", "-A"]);
+    git(&rig.project, &["commit", "-q", "-m", "rules"]);
+    rig.ok(&["init"]);
+    fs::write(rig.project.join(".autopilot").join("config.toml"), policy).unwrap();
+    rig
+}
+
+fn a_policy_needs_trust() {
+    let rig = with_policy("[policy]\nprotected = [\"RULES.md\"]\n");
+    let job = rig.create(serde_json::json!({}));
+    for command in ["start", "run"] {
+        let output = rig.autopilot(&[command, &job.id]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("autopilot trust"), "{error}");
+    }
+    assert!(rig.calls().is_empty());
+    assert!(rig.ok(&["trust"]).contains("RULES.md"));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    // A changed policy must be read and trusted again.
+    let file = rig.project.join(".autopilot").join("config.toml");
+    fs::write(&file, "[policy.hooks]\ndeliver = \"echo changed\"\n").unwrap();
+    rig.ok(&["task", "order", "more", "--job", &job.id]);
+    assert!(!rig.autopilot(&["start", &job.id]).status.success());
+    let inside = rig
+        .command(&["trust"])
+        .env("AUTOPILOT_SESSION", "1")
+        .output()
+        .unwrap();
+    assert!(!inside.status.success(), "a session trusted a policy");
+}
+
+fn the_policy_shapes_the_environment() {
+    let mut rig = with_policy(
+        "[policy]\nenv_remove = [\"GATE_TEST_BLOCK*\"]\n[policy.env]\nGATE_TEST_SET = \"yes\"\n",
+    );
+    rig.environment = vec![("GATE_TEST_BLOCKED", "secret".to_string())];
+    rig.ok(&["trust"]);
+    // The verify command gets the same environment.
+    let verify = if cfg!(windows) {
+        "if defined GATE_TEST_BLOCKED (exit 1) else (if \"%GATE_TEST_SET%\"==\"yes\" (exit 0) else (exit 1))"
+    } else {
+        "test -z \"$GATE_TEST_BLOCKED\" && test \"$GATE_TEST_SET\" = yes"
+    };
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "verify": verify }] }));
+    rig.script(&["fake see-env", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(tasks(&job)[0].attempts, 0);
+}
+
+fn protected_files_cannot_be_changed() {
+    let rig = with_policy("[policy]\nprotected = [\"RULES.md\", \"docs/**\"]\n");
+    rig.ok(&["trust"]);
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake edit-rules", "fake restore-rules", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let task = &tasks(&job)[0];
+    assert_eq!((task.status, task.attempts), (Status::Done, 1));
+    // A review session that changes one ends the job at once.
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake done", "fake meddle"]);
+    assert_eq!(rig.run(&job), JobStatus::Failed);
+    assert!(job.load_state().unwrap().summary.contains("RULES.md"));
+}
+
+fn review_and_delivery_gate_a_task() {
+    let deliver = if cfg!(windows) {
+        "if exist ..\\allow (type \"%AUTOPILOT_TEMP%\\deliver-%AUTOPILOT_TASK%.json\" >> ..\\delivered.json) else (echo no > ..\\allow & exit 1)"
+    } else {
+        "if [ -f ../allow ]; then cat \"$AUTOPILOT_TEMP/deliver-$AUTOPILOT_TASK.json\" >> ../delivered.json; else echo no > ../allow; exit 1; fi"
+    };
+    let rig = with_policy(&format!(
+        "[policy.review]\npaths = [\"src/**\"]\nprompt = \"review.md\"\nagent = \"spare\"\n[policy.hooks]\ndeliver = '''{deliver}'''\n"
+    ));
+    rig.ok(&["trust"]);
+    // Work that was there before the task is not the task's.
+    fs::write(rig.project.join("mine.txt"), "unfinished").unwrap();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&[
+        "fake edit-code",
+        "spare reject",
+        "fake done",
+        "spare approve",
+        // The delivery failed once.
+        "fake done",
+        "spare approve",
+        "fake complete",
+    ]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let task = &tasks(&job)[0];
+    assert_eq!(
+        (task.status, task.attempts),
+        (Status::Done, 2),
+        "{task:?}
+{}",
+        task.last_failure
+    );
+    assert!(
+        task.last_failure.contains("delivery failed"),
+        "{}",
+        task.last_failure
+    );
+    assert_eq!(rig.calls().len(), 7);
+    let delivered =
+        fs::read_to_string(rig.project.parent().unwrap().join("delivered.json")).unwrap();
+    let delivered: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+    assert_eq!(delivered["files"], serde_json::json!(["src/code.txt"]));
+    assert_eq!(delivered["excluded"], serde_json::json!(["mine.txt"]));
+    assert_eq!(delivered["task"], "T1");
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

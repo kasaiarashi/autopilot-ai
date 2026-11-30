@@ -96,7 +96,7 @@ pub enum Output<'a> {
 pub fn spawn(
     command: Command,
     workdir: &Path,
-    environment: &[(&str, OsString)],
+    environment: &[(String, OsString)],
     output: Output,
     errors: &Path,
 ) -> Result<Running> {
@@ -107,7 +107,7 @@ pub fn spawn(
 pub fn spawn_with_input(
     mut command: Command,
     workdir: &Path,
-    environment: &[(&str, OsString)],
+    environment: &[(String, OsString)],
     input: Option<&Path>,
     output: Output,
     errors: &Path,

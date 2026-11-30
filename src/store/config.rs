@@ -1,4 +1,4 @@
-use super::{Delivery, Home, Project, write_atomic};
+use super::{Delivery, Home, Policy, Project, write_atomic};
 use crate::agents::AgentOverride;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_dir: Option<String>,
     pub notify: NotifyConfig,
+    /// The safeguards. A project's own are used only after `autopilot trust`.
+    pub policy: Policy,
     pub cleanup: CleanupConfig,
     pub worker: WorkerTiming,
     /// Changes to built-in agents, and user-defined agents.

@@ -5,6 +5,7 @@
 mod config;
 mod job;
 mod limits;
+mod policy;
 mod project;
 mod queue;
 
@@ -14,6 +15,7 @@ pub use job::{
     RunningSession, Worktree,
 };
 pub use limits::{AgentLimit, SharedLimits};
+pub use policy::{Policy, PolicyHooks, ReviewGate, require_trust, trust};
 pub use project::{DATA_FOLDER, Project};
 pub use queue::{Kind, NewTask, Queue, Status, Task, is_waiting, lane_name, ready};
 

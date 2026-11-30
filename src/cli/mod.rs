@@ -47,6 +47,11 @@ struct Cli {
 enum Command {
     /// Create the .autopilot folder of a project, with its settings file
     Init,
+    /// Trust the safeguards ([policy]) in this project's config. Read them first
+    Trust,
+    /// Used by the reviewer of a change
+    #[command(subcommand)]
+    Review(ReviewCommand),
     /// Check the installed agents, the skill files and the settings
     Doctor,
     /// Show or change settings
@@ -328,6 +333,20 @@ struct AddArgs {
 }
 
 #[derive(Subcommand)]
+enum ReviewCommand {
+    /// The change may be delivered
+    Approve {
+        #[arg(long)]
+        findings: String,
+    },
+    /// The change must not be delivered
+    Reject {
+        #[arg(long)]
+        findings: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum NotifyCommand {
     /// Send a test note to every configured channel
     Test,
@@ -351,6 +370,38 @@ pub fn run() -> Result<()> {
                 project.config_file().display()
             );
             say!("  {} {}", paint(DIM, "temp"), project.temp_dir().display());
+            Ok(())
+        }
+        Command::Trust => {
+            refuse_inside_session("trust a policy")?;
+            let project = current_project(&home)?;
+            match store::trust(&home, &project)? {
+                Some(policy) => {
+                    say!("{policy}");
+                    say!(
+                        "{}",
+                        ui::ok(format!(
+                            "Trusted this policy of {}. A change to it needs a new `autopilot trust`.",
+                            project.folder().display()
+                        ))
+                    );
+                }
+                None => say!("This project has no [policy] in its config."),
+            }
+            Ok(())
+        }
+        Command::Review(command) => {
+            let verdict = std::env::var_os("AUTOPILOT_VERDICT")
+                .context("only the reviewer of a change gives a verdict")?;
+            let (word, findings) = match command {
+                ReviewCommand::Approve { findings } => ("approve", findings),
+                ReviewCommand::Reject { findings } => ("reject", findings),
+            };
+            store::write_atomic(
+                std::path::Path::new(&verdict),
+                &format!("{word}\n{findings}"),
+            )?;
+            say!("Recorded: {word}.");
             Ok(())
         }
         Command::Doctor => doctor(&home),
@@ -550,6 +601,7 @@ fn start(home: &Home, dir: &JobDir) -> Result<()> {
 
 // Problems that would end a background worker at once are reported to the caller instead.
 fn check_ready(home: &Home, dir: &JobDir, job: &Job) -> Result<()> {
+    store::require_trust(home, &Project::new(job.project()))?;
     let config = job_config(home, job)?;
     // A job worktree that was removed comes back from its branch, so the repository is what must exist.
     let needed = job

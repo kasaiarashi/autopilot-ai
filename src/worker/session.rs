@@ -1,6 +1,7 @@
 //! What one session does from start to end. Sessions of different lanes run at the same time, each on its
 //! own thread. They report an `Outcome`; the scheduler alone decides what happens to the job.
 
+use super::guard;
 use super::limit::{self, Limit};
 use super::process::{self, End, Output};
 use super::prompt;
@@ -148,12 +149,30 @@ impl Shared {
         self.cancel.load(Ordering::Relaxed) || self.dir.stop_file().exists()
     }
 
+    /// Takes the variables that the policy forbids out of a command's environment.
+    fn guarded(&self, mut command: std::process::Command) -> std::process::Command {
+        for pattern in &self.config.policy.env_remove {
+            let (name, prefix) = match pattern.strip_suffix('*') {
+                Some(prefix) => (prefix, true),
+                None => (pattern.as_str(), false),
+            };
+            let name = name.to_ascii_uppercase();
+            for (variable, _) in std::env::vars_os() {
+                let upper = variable.to_string_lossy().to_ascii_uppercase();
+                if upper == name || (prefix && upper.starts_with(&name)) {
+                    command.env_remove(variable);
+                }
+            }
+        }
+        command
+    }
+
     fn environment(
         &self,
         task: Option<&str>,
         lane: &str,
         number: u32,
-    ) -> Result<Vec<(&'static str, OsString)>> {
+    ) -> Result<Vec<(String, OsString)>> {
         let executable = std::env::current_exe()?;
         // The agent must find this same autopilot program by name.
         let mut path: Vec<PathBuf> = executable
@@ -165,7 +184,7 @@ impl Shared {
             path.extend(std::env::split_paths(&existing));
         }
         let temp = self.job.temp.as_os_str().to_os_string();
-        Ok(vec![
+        let mut environment: Vec<(&str, OsString)> = vec![
             ("PATH", std::env::join_paths(path)?),
             // Tools that ask the system for a temporary folder use the job's too.
             ("AUTOPILOT_TEMP", temp.clone()),
@@ -178,7 +197,19 @@ impl Shared {
             ("AUTOPILOT_SESSION", number.to_string().into()),
             ("AUTOPILOT_TASK", task.unwrap_or_default().into()),
             ("AUTOPILOT_LANE", lane.into()),
-        ])
+        ];
+        // Last, so that the policy has the final word.
+        Ok(environment
+            .drain(..)
+            .map(|(name, value)| (name.to_string(), value))
+            .chain(
+                self.config
+                    .policy
+                    .env
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.into())),
+            )
+            .collect())
     }
 
     /// Runs a hook, verify or command line in a lane's folder. Returns the end of its output.
@@ -194,7 +225,7 @@ impl Shared {
         let output = self.dir.logs_dir().join(format!("{base}.out"));
         let errors = self.dir.logs_dir().join(format!("{base}.err"));
         let running = process::spawn(
-            process::shell_command(line),
+            self.guarded(process::shell_command(line)),
             &place.folder,
             &self.environment(task, &place.lane, place.number)?,
             Output::File(&output),
@@ -285,6 +316,8 @@ pub struct Spec {
     pub agent: Option<Chosen>,
     /// A note for the prompt, such as work that must be merged by hand.
     pub note: String,
+    /// The agent of the review gate. `None`: the task's own agent, in a fresh session.
+    pub reviewer: Option<Chosen>,
 }
 
 #[derive(Default)]
@@ -391,7 +424,11 @@ fn agent_session(
     let task = spec.task.as_ref();
     let task_id = task.map(|t| t.id.as_str());
 
-    if let Some(hook) = &shared.job.hooks.before_session {
+    let hooks = [
+        &shared.config.policy.hooks.before_session,
+        &shared.job.hooks.before_session,
+    ];
+    for hook in hooks.into_iter().flatten() {
         let (end, output) = shared.run_shell("before_session", hook, place, task_id)?;
         if end == End::Interrupted {
             outcome.interrupted = true;
@@ -445,6 +482,12 @@ fn agent_session(
             }
         }
     }
+    let guarded = shared.config.policy.guards();
+    let baselines = if guarded {
+        Some(Baselines::take(shared, place, task_id)?)
+    } else {
+        None
+    };
     fs::write(
         &prompt_file,
         prompt::build(&prompt::Session {
@@ -457,6 +500,7 @@ fn agent_session(
             note: &spec.note,
             p4_baseline: &p4_baseline,
             p4_changelist: perforce_task.as_ref().map(|p| p.number),
+            policy: &shared.config.policy,
         }),
     )?;
     if spec.phase == Phase::Review {
@@ -499,7 +543,7 @@ fn agent_session(
             .with_context(|| format!("cannot write {}", transcript_file.display()))?,
     ));
     let mut running = process::spawn(
-        process::program_command(&chosen.program, &arguments),
+        shared.guarded(process::program_command(&chosen.program, &arguments)),
         &place.folder,
         &shared.environment(task_id, &place.lane, number)?,
         Output::Pipe,
@@ -556,12 +600,51 @@ fn agent_session(
         });
     }
 
+    // Before anything is accepted: did the session touch what only a person changes?
+    if let Some(baselines) = &baselines {
+        let touched = baselines.protected_changes(shared, place)?;
+        if !touched.is_empty() {
+            let why = format!(
+                "The session changed protected files: {}. Only a person changes them: restore them exactly (do not undo anything else).",
+                touched.join(", ")
+            );
+            shared.log(&why);
+            shared.notify(
+                Level::Warning,
+                "protected files were changed",
+                vec![why.clone()],
+            );
+            match task {
+                Some(task) => {
+                    outcome.reported = true;
+                    if shared.count_failure(&task.id, &why)? {
+                        outcome.blocked = 1;
+                    }
+                    return Ok(());
+                }
+                None => {
+                    outcome.fatal = Some(why);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     match task {
         Some(task) => {
             let now = queue.get(&task.id)?;
             outcome.reported = now.status != Status::Active && now.status != Status::Open;
             match now.status {
-                Status::Done => verify_done(shared, &now, place, perforce_task.as_ref(), outcome)?,
+                Status::Done => {
+                    let judged = Judged {
+                        task: &now,
+                        place,
+                        perforce_task: perforce_task.as_ref(),
+                        baselines: baselines.as_ref(),
+                        reviewer: spec.reviewer.as_ref().unwrap_or(chosen),
+                    };
+                    verify_done(shared, &judged, outcome)?
+                }
                 Status::Blocked => {
                     outcome.blocked = 1;
                     shared.notify_blocked(&now);
@@ -698,14 +781,23 @@ struct PerforceTask {
     opened_before: Vec<String>,
 }
 
+struct Judged<'a> {
+    task: &'a Task,
+    place: &'a Place,
+    perforce_task: Option<&'a PerforceTask>,
+    baselines: Option<&'a Baselines>,
+    /// The reviewer when the policy names none: the agent of the review phase, else the worker's.
+    reviewer: &'a Chosen,
+}
+
 /// Checks a task that a session reported as done.
-fn verify_done(
-    shared: &Shared,
-    task: &Task,
-    place: &Place,
-    perforce_task: Option<&PerforceTask>,
-    outcome: &mut Outcome,
-) -> Result<()> {
+fn verify_done(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Result<()> {
+    let Judged {
+        task,
+        place,
+        perforce_task,
+        ..
+    } = *judged;
     if let Some(verify) = &task.verify {
         // A check that a stop prevented or cut off says nothing about the work: the task opens again
         // without a failed attempt, and is never counted as done unverified.
@@ -744,10 +836,273 @@ fn verify_done(
     {
         return Ok(());
     }
+    if !review_and_deliver(shared, judged, outcome)? {
+        return Ok(());
+    }
     if shared.accept(task, place)? {
         outcome.done = 1;
     }
     Ok(())
+}
+
+/// What the task changed since its first session, and what all sessions changed since this one began.
+struct Baselines {
+    task: guard::Snapshot,
+    task_file: PathBuf,
+    session: guard::Snapshot,
+}
+
+impl Baselines {
+    fn take(shared: &Shared, place: &Place, task: Option<&str>) -> Result<Self> {
+        let session = {
+            let _guard = shared.git.lock();
+            guard::snapshot(&place.folder)?
+        };
+        let name = task.unwrap_or("review");
+        let task_file = shared.dir.root().join(format!("baseline-{name}.json"));
+        // An earlier session of the task left its start here: its changes belong to the task.
+        let first = match task.map(|_| store::read_json(&task_file)).transpose()? {
+            Some(Some(found)) => found,
+            _ => {
+                if task.is_some() {
+                    store::write_json(&task_file, &session)?;
+                }
+                session.clone()
+            }
+        };
+        Ok(Self {
+            task: first,
+            task_file,
+            session,
+        })
+    }
+
+    fn changes(&self, shared: &Shared, place: &Place) -> Result<(guard::Snapshot, Vec<String>)> {
+        let _guard = shared.git.lock();
+        let now = guard::snapshot(&place.folder)?;
+        let files = guard::changed(&place.folder, &self.task, &now)?;
+        Ok((now, files))
+    }
+
+    /// Protected files that this session changed, or that the task still holds changed.
+    fn protected_changes(&self, shared: &Shared, place: &Place) -> Result<Vec<String>> {
+        let (now, of_task) = self.changes(shared, place)?;
+        let of_session = {
+            let _guard = shared.git.lock();
+            guard::changed(&place.folder, &self.session, &now)?
+        };
+        let globs = &shared.config.policy.protected;
+        // A file that the session put back as the task found it is no longer a change of the task.
+        let restored: Vec<&String> = of_session
+            .iter()
+            .filter(|file| !of_task.contains(file))
+            .collect();
+        let mut touched = guard::matching(&of_task, globs);
+        touched.extend(
+            guard::matching(&of_session, globs)
+                .into_iter()
+                .filter(|file| !restored.contains(&file)),
+        );
+        touched.sort();
+        touched.dedup();
+        Ok(touched)
+    }
+}
+
+/// The review gate and the delivery step. Returns false when the task is not accepted; the failure is
+/// then recorded.
+fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Result<bool> {
+    let (task, place) = (judged.task, judged.place);
+    let Some(baselines) = judged.baselines else {
+        return Ok(true);
+    };
+    let (_, changed) = baselines.changes(shared, place)?;
+    let reviewed = match &shared.config.policy.review {
+        Some(gate) => guard::matching(&changed, &gate.paths),
+        None => Vec::new(),
+    };
+    let before = guard::fingerprint(&place.folder, &changed)?;
+    if !reviewed.is_empty()
+        && let Err(why) = review(shared, judged, &baselines.task.head, &changed, &reviewed)?
+    {
+        if shared.stop_requested() {
+            reopen_unchecked(shared, task)?;
+            outcome.interrupted = true;
+        } else if shared.count_failure(&task.id, &why)? {
+            outcome.blocked = 1;
+        }
+        return Ok(false);
+    }
+    if guard::fingerprint(&place.folder, &changed)? != before {
+        if shared.count_failure(&task.id, "Files changed while they were reviewed.")? {
+            outcome.blocked = 1;
+        }
+        return Ok(false);
+    }
+    if let Some(deliver) = &shared.config.policy.hooks.deliver
+        && !changed.is_empty()
+    {
+        // The list and the report go in files: their text never becomes part of a command line.
+        let data = shared.job.temp.join(format!("deliver-{}", task.id));
+        store::write_json(
+            &data.with_extension("json"),
+            &serde_json::json!({
+                "job": shared.job.id,
+                "task": task.id,
+                "title": task.title,
+                "result": task.result,
+                "base": baselines.task.head,
+                "files": changed,
+                "excluded": baselines.task.dirty.keys()
+                    .filter(|file| !changed.contains(file))
+                    .collect::<Vec<_>>(),
+            }),
+        )?;
+        let (end, output) = shared.run_shell("deliver", deliver, place, Some(&task.id))?;
+        if end == End::Interrupted {
+            reopen_unchecked(shared, task)?;
+            outcome.interrupted = true;
+            return Ok(false);
+        }
+        if !end.succeeded() {
+            let why = format!(
+                "The delivery failed ({}). Output:\n{output}",
+                end.describe()
+            );
+            if shared.count_failure(&task.id, &why)? {
+                outcome.blocked = 1;
+            }
+            return Ok(false);
+        }
+    }
+    let _ = fs::remove_file(&baselines.task_file);
+    Ok(true)
+}
+
+fn reopen_unchecked(shared: &Shared, task: &Task) -> Result<()> {
+    shared.dir.queue().update(&task.id, |t| {
+        t.status = Status::Active;
+        t.last_failure = "Reported done, but the worker stopped before verification.".into();
+        Ok(())
+    })
+}
+
+/// Runs a fresh agent on the difference. `Ok(Err(why))` is a change that was not approved.
+fn review(
+    shared: &Shared,
+    judged: &Judged,
+    base: &str,
+    changed: &[String],
+    reviewed: &[String],
+) -> Result<std::result::Result<(), String>> {
+    let (task, place) = (judged.task, judged.place);
+    let gate = shared
+        .config
+        .policy
+        .review
+        .clone()
+        .context("there is a review gate")?;
+    let chosen = judged.reviewer;
+    let logs = shared.dir.logs_dir();
+    let file = |extension: &str| {
+        logs.join(format!(
+            "review-{}-{:04}.{extension}",
+            task.id, place.number
+        ))
+    };
+    let diff_file = file("diff");
+    {
+        let _guard = shared.git.lock();
+        fs::write(
+            &diff_file,
+            guard::diff(&place.folder, base, changed, &shared.job.temp)?,
+        )?;
+    }
+    let verdict = file("verdict");
+    remove_if_present(&verdict)?;
+    let mut text = include_str!("../../templates/gate-review.md")
+        .replace("{{diff}}", &diff_file.display().to_string())
+        .replace("{{scratch}}", &shared.job.temp.display().to_string())
+        .replace("{{files}}", &reviewed.join(", "))
+        .replace(
+            "{{task}}",
+            &format!(
+                "{} {}\n{}\n{}",
+                task.id, task.title, task.details, task.acceptance
+            ),
+        );
+    if let Some(prompt) = &gate.prompt {
+        let path = place.folder.join(prompt);
+        let extra = fs::read_to_string(&path)
+            .with_context(|| format!("cannot read the review prompt {}", path.display()))?;
+        text.push_str("\n## What this project's reviewer checks\n");
+        text.push_str(&extra);
+    }
+    let prompt_file = file("md");
+    fs::write(&prompt_file, text)?;
+    shared.log(&format!(
+        "review of {} with {}: {}",
+        task.id,
+        chosen.label(),
+        reviewed.join(", ")
+    ));
+    let launch = format!(
+        "Read the file {} and follow it exactly.",
+        prompt_file.display()
+    );
+    let arguments = chosen.agent.arguments(
+        &Placeholders {
+            prompt: &launch,
+            job_dir: shared.dir.root(),
+            temp_dir: &shared.job.temp,
+            workdir: &place.folder,
+        },
+        chosen.model.as_deref(),
+    );
+    let mut environment = shared.environment(None, &place.lane, place.number)?;
+    environment.push(("AUTOPILOT_VERDICT".into(), verdict.clone().into()));
+    let transcript = Arc::new(Mutex::new(Transcript::create(
+        &file("log"),
+        chosen.agent.stream,
+        shared.config.cleanup.max_transcript_mb * 1024 * 1024,
+    )?));
+    let mut running = process::spawn(
+        shared.guarded(process::program_command(&chosen.program, &arguments)),
+        &place.folder,
+        &environment,
+        Output::Pipe,
+        &file("err"),
+    )?;
+    let source = running
+        .take_output()
+        .context("the reviewer has no output")?;
+    let (finished, reading) = mpsc::channel();
+    let sink = transcript.clone();
+    thread::spawn(move || {
+        Transcript::consume(&sink, source);
+        let _ = finished.send(());
+    });
+    let limit = Duration::from_secs(shared.job.limits.session_minutes.saturating_mul(60));
+    let end = running.wait(limit, shared.poll(), || shared.stop_requested())?;
+    let _ = reading.recv_timeout(READER_TIMEOUT);
+    let Some(answer) = read_optional(&verdict)? else {
+        return Ok(Err(format!(
+            "The reviewer gave no verdict ({}).",
+            end.describe()
+        )));
+    };
+    match answer.split_once('\n') {
+        Some(("approve", findings)) => {
+            shared.log(&format!(
+                "review of {} approved: {}",
+                task.id,
+                crate::ui::clip(findings, 200)
+            ));
+            Ok(Ok(()))
+        }
+        Some((_, findings)) => Ok(Err(format!("The review rejected the change:\n{findings}"))),
+        None => Ok(Err("The reviewer's verdict could not be read.".into())),
+    }
 }
 
 pub fn append(path: &Path, line: &str) {

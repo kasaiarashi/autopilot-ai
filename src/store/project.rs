@@ -30,6 +30,20 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 # [notify]
 # heartbeat_minutes = 30
 
+# Safeguards for every job. They can run commands, so they count only after `autopilot trust`.
+# [policy]
+# rules = ["Do not commit."]
+# protected = ["AGENTS.md", "docs/rules/**"]
+# env_remove = ["AWS_*"]
+# [policy.env]
+# NO_NETWORK = "1"
+# [policy.review]
+# paths = ["server/**"]
+# prompt = "tools/review.md"
+# [policy.hooks]
+# before_session = "..."
+# deliver = "..."
+
 # [cleanup]
 # keep_sessions = 30
 # log_days = 14

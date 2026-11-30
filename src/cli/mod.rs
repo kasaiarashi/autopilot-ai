@@ -99,6 +99,9 @@ enum Command {
         /// Do not wait for the rest of the logon
         #[arg(long)]
         now: bool,
+        /// Set on the hidden process that does the waiting
+        #[arg(long)]
+        waiting: bool,
     },
     /// Run a worker's processes at low CPU and GPU priority, or at normal priority again (Windows)
     Priority {
@@ -522,7 +525,23 @@ pub fn run() -> Result<()> {
             refuse_inside_session("change what starts with Windows")?;
             autostart::autostart(&home, &resolve_job(&home, job.job)?.id, remove)
         }
-        Command::Logon { job, home, now } => {
+        Command::Logon {
+            job,
+            home,
+            now,
+            waiting,
+        } => {
+            if !now && !waiting {
+                // The window of the startup entry closes at once: a hidden process waits instead, so
+                // that nobody can end the wait by closing a window.
+                let folder = home.display().to_string();
+                detach::start(
+                    &std::env::current_exe()?,
+                    &["logon", &job, "--home", &folder, "--waiting"],
+                    &home,
+                )?;
+                return Ok(());
+            }
             let home = Home::new(home);
             if !now {
                 autostart::wait_after_logon();

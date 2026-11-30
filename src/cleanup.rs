@@ -16,8 +16,12 @@ const DAY: u64 = 24 * 60 * 60;
 
 /// The session that a log file belongs to: `session-0007.log`, `verify-T1-0007.out`.
 fn session_number(name: &str) -> Option<u32> {
-    let stem = name.split('.').next()?;
-    stem.rsplit('-').next()?.parse().ok()
+    // The number is the last `-NNNN.` of the name: the task id before it may hold dots and digits.
+    name.match_indices('.').rev().find_map(|(end, _)| {
+        let digits = name[..end].rsplit_once('-')?.1;
+        let numbered = digits.len() >= 4 && digits.bytes().all(|b| b.is_ascii_digit());
+        numbered.then(|| digits.parse().ok()).flatten()
+    })
 }
 
 /// Deletes the old session logs of one job. Returns what it did (or would do).
@@ -246,6 +250,12 @@ mod tests {
     fn keeps_the_newest_sessions_and_the_running_ones() {
         let root = tempfile::tempdir().unwrap();
         let dir = JobDir::at("j", root.path().join("j"));
+        // A task id may hold dots and digits, as `V1.2-1234.5` does.
+        assert_eq!(session_number("verify-V1.2-1234.5-0007.out"), Some(7));
+        assert_eq!(session_number("review-A.1-0012.diff"), Some(12));
+        assert_eq!(session_number("session-0007.p4-opened.txt"), Some(7));
+        assert_eq!(session_number("session-10000.status.md"), Some(10000));
+        assert_eq!(session_number("notes.txt"), None);
         fs::create_dir_all(dir.logs_dir()).unwrap();
         for number in 1..=5 {
             for name in [

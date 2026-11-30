@@ -63,13 +63,26 @@ impl Project {
         }
     }
 
-    /// The nearest folder, from `start` up, that has project data. The user's autopilot home does not
-    /// count.
+    /// The nearest folder, from `start` up, that has project data. An autopilot home does not count.
     pub fn find(home: &Home, start: &Path) -> Option<Self> {
-        start
-            .ancestors()
-            .map(Self::new)
-            .find(|project| project.data().is_dir() && !project.is_home(home))
+        let usual = super::user_home()
+            .ok()
+            .map(|folder| folder.join(DATA_FOLDER));
+        Self::search(home, usual.as_deref(), start)
+    }
+
+    /// `usual` is the `.autopilot` of the user's home folder. It is no project even when
+    /// `AUTOPILOT_HOME` names another folder: temporary folders, among others, lie below it. A folder
+    /// that holds a list of jobs is somebody's autopilot home too. This only reads.
+    fn search(home: &Home, usual: Option<&Path>, start: &Path) -> Option<Self> {
+        let usual = usual.map(normalized);
+        start.ancestors().map(Self::new).find(|project| {
+            let data = project.data();
+            data.is_dir()
+                && !project.is_home(home)
+                && !data.join("registry.json").is_file()
+                && usual.as_deref() != Some(normalized(&data).as_str())
+        })
     }
 
     pub fn folder(&self) -> &Path {
@@ -165,5 +178,31 @@ impl Project {
             None => target.remove(&name),
         };
         write_atomic(&path, &toml::to_string_pretty(&table)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_autopilot_home_is_not_a_project() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        let usual = user.join(DATA_FOLDER);
+        let other = user.join("second");
+        let project = other.join("app");
+        let start = project.join("src");
+        for folder in [&usual, &other.join(DATA_FOLDER), &start] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(other.join(DATA_FOLDER).join("registry.json"), "{}").unwrap();
+        let home = Home::new(root.path().join("elsewhere"));
+        let find = || Project::search(&home, Some(&usual), &start);
+        // Neither the user's usual folder nor another home is found. What lies above the test's own
+        // folder is not this test's business.
+        assert!(find().is_none_or(|found| !found.folder().starts_with(root.path())));
+        fs::create_dir_all(project.join(DATA_FOLDER)).unwrap();
+        assert_eq!(find().unwrap().folder(), project);
     }
 }

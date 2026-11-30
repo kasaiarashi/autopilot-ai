@@ -779,9 +779,6 @@ impl Worker {
                 summary.push_str(line);
             }
             lines.extend(closing);
-            if let Err(error) = cleanup::remove_temp(&shared.job) {
-                shared.log(&format!("the temp folder stays: {error:#}"));
-            }
         }
         let level = match finish.status {
             JobStatus::Completed => Level::Good,
@@ -794,6 +791,12 @@ impl Worker {
         self.set_status(finish.status, "")?;
         shared.log(&format!("{}: {}", finish.status.label(), finish.message));
         shared.notify(level, finish.status.label(), lines);
+        // After the last note, which may still need files from it.
+        if finish.status == JobStatus::Completed
+            && let Err(error) = cleanup::remove_temp(&shared.job)
+        {
+            shared.log(&format!("the temp folder stays: {error:#}"));
+        }
         Ok(())
     }
 

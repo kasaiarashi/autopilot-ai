@@ -48,6 +48,18 @@ impl Finish {
     }
 }
 
+/// A `before_session` hook that fails. No agent session starts before the next try is due.
+struct HookOutage {
+    /// The session number of the latest failed try.
+    session: u32,
+    delay_seconds: u64,
+    next_try: Instant,
+    next_try_at: DateTime<Local>,
+}
+
+/// How much of a hook's output goes into the note. Its end says what went wrong.
+const HOOK_NOTE_CHARS: usize = 500;
+
 /// Whether an agent can run a task now.
 enum Choice {
     Ready(Box<Chosen>),
@@ -96,6 +108,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         no_progress: 0,
         backoff: HashMap::new(),
         retry_at: HashMap::new(),
+        hook_outage: None,
         sender,
         receiver,
         waiting_note: false,
@@ -147,6 +160,8 @@ struct Worker {
     /// The growing delay of a lane whose sessions fail fast.
     backoff: HashMap<String, u64>,
     retry_at: HashMap<String, Instant>,
+    /// Set while a `before_session` hook fails.
+    hook_outage: Option<HookOutage>,
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
     waiting_note: bool,
@@ -259,6 +274,10 @@ impl Worker {
         let mut earliest: Option<DateTime<Local>> = None;
         let mut started = 0;
         let mut delayed = false;
+        let held_by_hook = self
+            .hook_outage
+            .as_ref()
+            .is_some_and(|outage| outage.next_try > Instant::now());
         for task in candidates {
             let parallel = shared.job.limits.max_parallel.max(1) as usize;
             if self.state.running.len() >= parallel || self.limit_reached().is_some() {
@@ -269,6 +288,11 @@ impl Worker {
                 .get(&task.lane)
                 .is_some_and(|at| *at > Instant::now())
             {
+                delayed = true;
+                continue;
+            }
+            // A command task has no hook to pass.
+            if held_by_hook && task.kind != Kind::Command {
                 delayed = true;
                 continue;
             }
@@ -288,7 +312,8 @@ impl Worker {
                     }
                 }
             };
-            self.start(phase, Some(queue.claim(&task.id)?), agent)?;
+            let was_open = task.status == Status::Open;
+            self.start(phase, Some(queue.claim(&task.id)?), agent, was_open)?;
             started += 1;
         }
         if started > 0 || !self.state.running.is_empty() {
@@ -299,6 +324,10 @@ impl Worker {
         // Nothing runs and nothing started.
         if let Some(until) = earliest {
             return self.wait_for_limit(until).map(|()| None);
+        }
+        // Before the review too: it is an agent session like any other.
+        if held_by_hook {
+            return self.wait_for_hook().map(|()| None);
         }
         if delayed {
             return Ok(None);
@@ -316,13 +345,19 @@ impl Worker {
             ))?));
         }
         match self.choose_agent(Phase::Review, None)? {
-            Choice::Ready(chosen) => self.start(Phase::Review, None, Some(*chosen))?,
+            Choice::Ready(chosen) => self.start(Phase::Review, None, Some(*chosen), false)?,
             Choice::Limited(until) => self.wait_for_limit(until)?,
         }
         Ok(None)
     }
 
-    fn start(&mut self, phase: Phase, task: Option<Task>, agent: Option<Chosen>) -> Result<()> {
+    fn start(
+        &mut self,
+        phase: Phase,
+        task: Option<Task>,
+        agent: Option<Chosen>,
+        was_open: bool,
+    ) -> Result<()> {
         let shared = self.shared.clone();
         self.sessions += 1;
         self.state.sessions += 1;
@@ -365,6 +400,7 @@ impl Worker {
         };
         let spec = Spec {
             reviewer,
+            was_open,
             place: Place {
                 number,
                 lane,
@@ -431,6 +467,19 @@ impl Worker {
         self.save_state()?;
         if let Some(reason) = &outcome.fatal {
             return Ok(Some(Finish::new(JobStatus::Failed, reason.clone())));
+        }
+        if let Some(failure) = &outcome.hook_failed {
+            self.hook_failed(outcome.number, failure)?;
+            return Ok(None);
+        }
+        // An older session of another lane says nothing about the hook after its latest failure.
+        if outcome.hooks_passed
+            && self
+                .hook_outage
+                .as_ref()
+                .is_some_and(|outage| outcome.number >= outage.session)
+        {
+            self.hook_outage = None;
         }
         if let Some(found) = outcome.limit.clone() {
             if let Some(finish) = self.agent_limited(&outcome, found)? {
@@ -499,6 +548,68 @@ impl Worker {
             shared.log(&format!("cleanup failed: {error:#}"));
         }
         Ok(None)
+    }
+
+    /// A try that a hook refused costs no session, attempt or number. The first one of an outage sends a
+    /// note; the delay before the next try grows.
+    fn hook_failed(&mut self, number: u32, failure: &str) -> Result<()> {
+        let shared = self.shared.clone();
+        self.sessions = self.sessions.saturating_sub(1);
+        if number == self.state.sessions {
+            self.state.sessions -= 1;
+        }
+        let timing = &shared.config.worker;
+        let now = Instant::now();
+        let previous = self.hook_outage.as_ref();
+        let first = previous.is_none();
+        // Lanes that were tried together count as one try.
+        let (delay, next_try) = match previous.filter(|outage| outage.next_try > now) {
+            Some(pending) => (pending.delay_seconds, pending.next_try),
+            None => {
+                let delay = previous.map_or(timing.backoff_start_seconds, |outage| {
+                    (outage.delay_seconds * 2).min(timing.backoff_max_seconds)
+                });
+                (delay, now + Duration::from_secs(delay))
+            }
+        };
+        let wait = chrono::Duration::from_std(next_try.saturating_duration_since(now))?;
+        self.hook_outage = Some(HookOutage {
+            session: number,
+            delay_seconds: delay,
+            next_try,
+            next_try_at: Local::now() + wait,
+        });
+        shared.log(&format!(
+            "the before_session hook failed: no agent started. Next try in {}",
+            crate::ui::duration(delay)
+        ));
+        if first {
+            let skip = failure.chars().count().saturating_sub(HOOK_NOTE_CHARS);
+            shared.notify(
+                Level::Error,
+                "the before_session hook failed",
+                vec![
+                    "No agent session starts until it succeeds. The worker keeps trying, with a growing delay."
+                        .to_string(),
+                    failure.chars().skip(skip).collect(),
+                ],
+            );
+        }
+        self.save_state()
+    }
+
+    fn wait_for_hook(&mut self) -> Result<()> {
+        let Some(outage) = &self.hook_outage else {
+            return Ok(());
+        };
+        let current = format!(
+            "the before_session hook failed; trying again at {}",
+            outage.next_try_at.format("%H:%M:%S")
+        );
+        if self.state.status != JobStatus::Waiting || self.state.current != current {
+            self.set_status(JobStatus::Waiting, &current)?;
+        }
+        Ok(())
     }
 
     fn try_complete(&mut self, summary: &str, number: u32) -> Result<Option<Finish>> {

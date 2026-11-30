@@ -128,6 +128,14 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "a_failing_before_session_hook_starts_no_agent",
+            a_failing_before_session_hook_starts_no_agent,
+        ),
+        (
+            "a_before_session_hook_that_recovers_costs_nothing",
+            a_before_session_hook_that_recovers_costs_nothing,
+        ),
+        (
             "the_policy_shapes_the_environment",
             the_policy_shapes_the_environment,
         ),
@@ -1527,6 +1535,72 @@ fn review_and_delivery_gate_a_task() {
     assert_eq!(delivered["files"], serde_json::json!(["src/code.txt"]));
     assert_eq!(delivered["excluded"], serde_json::json!(["mine.txt"]));
     assert_eq!(delivered["task"], "T1");
+}
+
+/// The notes about a hook that blocks sessions.
+fn hook_notes(job: &JobDir) -> usize {
+    fs::read_to_string(job.events_file())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("before_session hook failed"))
+        .count()
+}
+
+fn a_failing_before_session_hook_starts_no_agent() {
+    let rig = Rig::new();
+    // Each try leaves a line, and shows what a hook is told.
+    let hook = if cfg!(windows) {
+        ">>tries.txt echo %AUTOPILOT_JOB% %AUTOPILOT_TASK% %AUTOPILOT_SESSION%& echo the server is down& exit 1"
+    } else {
+        "echo $AUTOPILOT_JOB $AUTOPILOT_TASK $AUTOPILOT_SESSION >> tries.txt; echo the server is down; exit 1"
+    };
+    let job = rig.create(serde_json::json!({ "hooks": { "before_session": hook } }));
+    let settings = rig.home.join("config.toml");
+    let text = fs::read_to_string(&settings).unwrap();
+    let slower = text.replace("backoff_start_seconds = 0", "backoff_start_seconds = 1");
+    fs::write(&settings, slower).unwrap();
+    rig.script(&["fake done"]);
+    rig.ok(&["start", &job.id]);
+    let tries = || fs::read_to_string(rig.project.join("tries.txt")).unwrap_or_default();
+    wait_until("three tries", || tries().lines().count() >= 3);
+    assert!(job.is_running(), "the worker keeps trying");
+    wait_until("the waiting state", || {
+        job.load_state().unwrap().status == JobStatus::Waiting
+    });
+    rig.ok(&["stop", &job.id]);
+    assert!(rig.calls().is_empty(), "an agent started");
+    assert_eq!(job.load_state().unwrap().status, JobStatus::Stopped);
+    // A try uses no session number and no attempt, and the task is open as before.
+    let task = &tasks(&job)[0];
+    assert_eq!((task.status, task.attempts), (Status::Open, 0));
+    let expected = format!("{} T1 1", job.id);
+    assert!(
+        tries().lines().all(|line| line.trim() == expected),
+        "{}",
+        tries()
+    );
+    assert_eq!(hook_notes(&job), 1, "one note, not one for each try");
+    let events = fs::read_to_string(job.events_file()).unwrap();
+    assert!(events.contains("the server is down"), "{events}");
+}
+
+fn a_before_session_hook_that_recovers_costs_nothing() {
+    let rig = Rig::new();
+    // Fails on its first run only.
+    let hook = if cfg!(windows) {
+        r"if exist ..\allow (exit 0) else (echo x> ..\allow & exit 1)"
+    } else {
+        "if [ -f ../allow ]; then exit 0; else echo x > ../allow; exit 1; fi"
+    };
+    let job = rig.create(serde_json::json!({
+        "hooks": { "before_session": hook },
+        "limits": { "max_sessions": 2, "max_no_progress": 1 }
+    }));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(job.load_state().unwrap().sessions, 2);
+    assert_eq!(tasks(&job)[0].attempts, 0);
+    assert_eq!(hook_notes(&job), 1);
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

@@ -19,22 +19,30 @@ struct File {
 #[derive(Deserialize)]
 struct Item {
     id: String,
+    #[serde(deserialize_with = "text")]
     title: String,
     /// `implement` (the default), `plan` or `command`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     kind: String,
     /// `open`, `active`, `done` or `parked`.
     status: String,
     /// An order of the user. It goes before the other open items.
     #[serde(default)]
     owner: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     acceptance: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     result: String,
     /// The arguments of a command item.
     #[serde(default)]
     command: Option<Vec<String>>,
+}
+
+/// A text that the file may leave as `null`.
+fn text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// An argument as the platform shell takes it.
@@ -65,7 +73,8 @@ fn convert(items: Vec<Item>, command_prefix: &str) -> Result<Vec<(NewTask, Statu
         };
         let mut task = NewTask {
             id: Some(item.id.clone()),
-            title: item.title,
+            // One line: a title appears in lists and in every prompt.
+            title: item.title.split_whitespace().collect::<Vec<_>>().join(" "),
             acceptance: item.acceptance,
             ..Default::default()
         };

@@ -227,7 +227,7 @@ pub fn build(session: &Session) -> String {
             Status::Open | Status::Active if task.is_none_or(|t| t.id != item.id) => {
                 waiting += 1;
                 if waiting <= WAITING_SHOWN {
-                    let _ = writeln!(text, "- waiting {}: {}", item.id, item.title);
+                    let _ = writeln!(text, "- waiting {}: {}", item.id, one_line(&item.title));
                 }
             }
             _ => {}

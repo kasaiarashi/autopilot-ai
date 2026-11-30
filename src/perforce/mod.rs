@@ -1,14 +1,15 @@
-//! Perforce. The agents run the `p4` commands themselves, following `templates/p4-*.md`: they open their
-//! files and submit. The worker does two things around them. It makes each task's empty changelist, because
-//! the obvious command for that (`p4 change -o | p4 change -i`) also moves every file of the user's default
-//! changelist into the new one. And it checks what a session reports: the state of the changelist, and that
-//! no file that was open before the session is in it.
+//! Perforce. The worker makes each task's empty changelist, because the obvious command for that
+//! (`p4 change -o | p4 change -i`) also moves every file of the user's default changelist into the new one.
+//! Sessions open their files in it as they change them (`open`, `hook`). The worker then looks for changes
+//! that nobody opened (`check`), and delivers the changelist itself (`submit`).
 
+pub mod check;
 pub mod hook;
 pub mod open;
+pub mod submit;
 
 use crate::agents::which;
-use crate::store::{Delivery, normalized};
+use crate::store::normalized;
 use crate::worker::process::{self, End, Output};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -26,7 +27,12 @@ struct Answer {
 
 /// Runs `p4` in a folder, so that its P4CONFIG file counts.
 fn p4(folder: &Path, scratch: &Path, arguments: &[&str]) -> Result<Answer> {
-    p4_with_input(folder, scratch, arguments, None)
+    run(folder, scratch, arguments, None, TIMEOUT)
+}
+
+/// `p4` for a command that can take long, such as a scan of the workspace or a submit.
+fn p4_timed(folder: &Path, scratch: &Path, arguments: &[&str], limit: Duration) -> Result<Answer> {
+    run(folder, scratch, arguments, None, limit)
 }
 
 fn p4_with_input(
@@ -34,6 +40,16 @@ fn p4_with_input(
     scratch: &Path,
     arguments: &[&str],
     input: Option<&str>,
+) -> Result<Answer> {
+    run(folder, scratch, arguments, input, TIMEOUT)
+}
+
+fn run(
+    folder: &Path,
+    scratch: &Path,
+    arguments: &[&str],
+    input: Option<&str>,
+    limit: Duration,
 ) -> Result<Answer> {
     let program = which("p4").context("p4 is not on PATH")?;
     std::fs::create_dir_all(scratch)?;
@@ -58,7 +74,7 @@ fn p4_with_input(
         Output::File(&output),
         &errors,
     )?;
-    let end = running.wait(TIMEOUT, POLL, || false)?;
+    let end = running.wait(limit, POLL, || false)?;
     let read = |file: &Path| {
         let text = std::fs::read(file).unwrap_or_default();
         let _ = std::fs::remove_file(file);
@@ -69,7 +85,7 @@ fn p4_with_input(
     if end == End::TimedOut {
         bail!(
             "p4 did not answer within {} s (is the server reachable?)",
-            TIMEOUT.as_secs()
+            limit.as_secs()
         );
     }
     Ok(Answer {
@@ -85,6 +101,20 @@ fn field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.strip_prefix("... ")?.split_once(' ')?;
         (key == name).then(|| value.trim())
     })
+}
+
+/// The records of `p4 -ztag` output that describes several files. Each starts with its `depotFile`.
+fn records(output: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for line in output.lines() {
+        if line.starts_with("... depotFile ") || all.is_empty() {
+            all.push(String::new());
+        }
+        let record = all.last_mut().expect("just added");
+        record.push_str(line);
+        record.push('\n');
+    }
+    all
 }
 
 /// True when the folder is in a Perforce workspace and the depot knows files in it. A git repository
@@ -207,8 +237,27 @@ pub fn delete_if_empty(folder: &Path, scratch: &Path, number: u32) -> bool {
     p4(folder, scratch, &["change", "-d", &number.to_string()]).is_ok_and(|a| a.succeeded)
 }
 
+/// The change of one open file, as `p4 diff` shows it.
+pub fn difference_of(folder: &Path, scratch: &Path, depot: &str) -> Result<Vec<u8>> {
+    let answer = p4(folder, scratch, &["diff", "-du", depot])?;
+    if !answer.succeeded {
+        bail!("p4 diff failed: {}", answer.errors.trim());
+    }
+    Ok(answer.output.into_bytes())
+}
+
+/// Closes one file of a changelist: it gets the depot's content again.
+pub fn revert(folder: &Path, scratch: &Path, change: &str, file: &Path) -> Result<()> {
+    let file = open::spec(file);
+    let answer = p4(folder, scratch, &["revert", "-c", change, &file])?;
+    if !answer.succeeded {
+        bail!("p4 revert of {file} failed: {}", answer.errors.trim());
+    }
+    Ok(())
+}
+
 /// The depot files that were open before a session, except those of the task's own changelist.
-fn others_files(opened_before: &[String], own: u32) -> Vec<&str> {
+pub fn others_files(opened_before: &[String], own: u32) -> Vec<&str> {
     // "//depot/a.txt#1 - edit change 12 (text)"
     let own = format!(" change {own} (");
     opened_before
@@ -216,83 +265,6 @@ fn others_files(opened_before: &[String], own: u32) -> Vec<&str> {
         .filter(|line| !line.contains(&own))
         .filter_map(|line| line.split_once('#').map(|(file, _)| file))
         .collect()
-}
-
-#[derive(Debug)]
-pub enum Verdict {
-    Good,
-    /// The report does not hold.
-    Wrong(String),
-    /// The changelist holds files that were open before the session: someone else's work.
-    Foreign(Vec<String>),
-}
-
-/// What a session was given, to judge what it reports.
-pub struct Delivered<'a> {
-    pub folder: &'a Path,
-    pub scratch: &'a Path,
-    pub delivery: Delivery,
-    pub marker: &'a str,
-    /// The changelist that the worker made for the session.
-    pub given: u32,
-    pub opened_before: &'a [String],
-}
-
-/// Checks a reported changelist. `Err` means that the server could not be asked.
-pub fn check_changelist(session: &Delivered, number: u32) -> Result<Verdict> {
-    let (folder, scratch) = (session.folder, session.scratch);
-    let text = number.to_string();
-    let change = p4(folder, scratch, &["-ztag", "describe", "-s", &text])?;
-    let Some(status) = field(&change.output, "status").filter(|_| change.succeeded) else {
-        let why = change.errors.trim();
-        // The server's own words for a number that does not exist.
-        if why.contains("no such changelist") || why.contains("unknown") {
-            return Ok(Verdict::Wrong(format!(
-                "Changelist {number} does not exist. A submit can give a changelist a new number: report the final one."
-            )));
-        }
-        bail!("p4 describe failed: {why}");
-    };
-    if !change.output.contains(session.marker) {
-        return Ok(Verdict::Wrong(format!(
-            "Changelist {number} is not this task's: its description lacks `{}`.",
-            session.marker
-        )));
-    }
-    let inside: Vec<String> = if status == "submitted" {
-        values(&change.output, "depotFile")
-            .map(str::to_string)
-            .collect()
-    } else {
-        opened_in(folder, scratch, number)?
-    };
-    let others = others_files(session.opened_before, session.given);
-    let foreign: Vec<String> = inside
-        .iter()
-        .filter(|file| others.contains(&file.as_str()))
-        .cloned()
-        .collect();
-    if !foreign.is_empty() {
-        return Ok(Verdict::Foreign(foreign));
-    }
-    Ok(match (session.delivery, status) {
-        (Delivery::Submit, "submitted") => Verdict::Good,
-        (Delivery::Submit, _) => {
-            Verdict::Wrong(format!("Changelist {number} is {status}, not submitted."))
-        }
-        (_, "pending") if inside.is_empty() => {
-            Verdict::Wrong(format!("Changelist {number} holds no files."))
-        }
-        (_, "pending") => Verdict::Good,
-        _ => Verdict::Wrong(format!(
-            "Changelist {number} is {status}; this job must leave it pending, not submit it."
-        )),
-    })
-}
-
-/// True when the task's changelist still holds files, for a report that says "no changes".
-pub fn holds_files(folder: &Path, scratch: &Path, number: u32) -> Result<bool> {
-    Ok(!opened_in(folder, scratch, number)?.is_empty())
 }
 
 #[cfg(test)]

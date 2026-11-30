@@ -8,7 +8,7 @@ Hand a task to your AI coding agent and walk away. `autopilot` runs fresh agent 
 
 The session you are in asks what it needs to know, writes the tasks, shows them to you and, after your yes, starts the worker. You can then close it.
 
-> **Warning:** the worker runs agents **unattended with every tool permission approved automatically**. They can run any command on your computer with your rights, and by default they edit your project folder in place. In a Perforce workspace they also **submit** by default. Use it only on projects and machines where you accept that.
+> **Warning:** the worker runs agents **unattended with every tool permission approved automatically**. They can run any command on your computer with your rights, and by default they edit your project folder in place. In a Perforce workspace autopilot also **submits** their work by default. Use it only on projects and machines where you accept that.
 
 ## Install
 
@@ -136,43 +136,76 @@ Every session writes a readable transcript to `logs/session-NNNN.log` in the job
 
 ## Perforce
 
-In a Perforce workspace, a job works in place and **the agents run the `p4` commands themselves**: they open their files in the task's changelist, verify, sync, resolve and **submit**.
+In a Perforce workspace, a job works in place. **Each task gets its own numbered changelist before its session starts, every file goes into it as it changes, and autopilot delivers it itself.** Sessions never submit.
 
-| `perforce` | What a session does |
+| `perforce` | What autopilot does with a task that passed its checks |
 |---|---|
-| `submit` (default in a workspace) | Submits each task's changelist once its work is verified. |
-| `changelist` | Leaves each changelist pending for you to review and submit. |
+| `submit` (default in a workspace) | Submits its changelist. |
+| `changelist` | Leaves its changelist pending for you to review and submit. |
 | `off` | Does not use Perforce. |
 
 Set it in the plan, with `job create --perforce changelist`, or with `autopilot config set perforce changelist [--project]`.
 
-**Files go into the task's changelist as they change**, so nothing has to be collected later and nothing lands in your default changelist:
+> **Changed:** until now, sessions ran `p4 sync`, `p4 resolve` and `p4 submit` themselves. Now autopilot does.
 
+### How files get into the changelist
+
+- **The worker creates each task's changelist**, empty. The usual `p4 change -o | p4 change -i` would move every file of your default changelist into it.
 - **Claude Code** gets hooks for each session. Before its file tools write a file, the file is opened in the task's changelist; a new file is added right after.
 - **Shell commands, scripts and other agents** use `autopilot p4 edit`, `add`, `delete` and `move`. Sessions are told to open a file before they change it.
 - A file is **refused** when it may hold someone else's work: it is open in another changelist, it was changed or deleted without being opened, or Perforce does not know it and it is older than the session. An outdated locked binary is synced safely before it is opened.
-- With Claude Code, shell commands that would lose work or fill the default changelist are refused too: a plain or forced `p4 sync`, `p4 clean`, `p4 edit` without the task's changelist, `cbt submit` and the like.
+- With Claude Code, shell commands that would lose work or fill the default changelist are refused too: a plain or forced `p4 sync`, `p4 clean`, `p4 edit` without the task's changelist, `p4 submit`, `cbt submit` and the like.
 - Review sessions have no changelist, so they can open nothing.
 
-**Warning:** where text files have the Perforce type `text+w`, a plain `p4 sync` can silently overwrite a change that was never opened, even with `noclobber` (seen on a 2025.2 test server with default settings). `p4 sync -s` kept such changes there.
+### Changes that nobody opened
 
-Limits of this:
+Where files are always writable, a script, build or tool can change one without opening it, and Perforce says nothing. So autopilot runs `p4 reconcile -n` (a preview that changes nothing) before and after each session of a task, and before and after command tasks.
 
-- The check of shell commands only catches mistakes. A script or tool can still change files, and **autopilot does not yet look for changes that were never opened.**
-- Claude Code runs a tool when its hook times out. A hook that crashes or is missing refuses the tool.
-- Tools that write files in other ways, such as MCP servers, are not covered.
+- What differed **before** the session is yours. It is never delivered and can never be claimed. If it changes during the session, the worker log says so.
+- What is **new** afterwards was missed. The task is not accepted. Its next session takes each file with `autopilot p4 claim --why "..."` or rejects it with `disclaim --why "..."`; both are noted in the job's `p4-<task>.json`. autopilot cannot know who wrote such a file, so **a file that you made during a session shows up too**.
+- If the preview fails or times out, nothing is delivered.
+
+The preview reads the whole of each scope. In a large workspace, name what matters and check how long it takes:
+
+```toml
+perforce_scopes = ["Source/...", "Content/...", "README.md"]   # default: ["./..."]
+perforce_check_seconds = 900
+```
+
+A change outside the scopes, or in an ignored file, is not seen.
+
+### How autopilot delivers
+
+After the task's `verify` (and the review of your policy, if it has one), the worker:
+
+1. checks that the changelist still is as the session left it, and holds nothing that was open before the session;
+2. closes unchanged files, and writes the description. The session writes it to a file named in its instructions; lines that credit a tool or model are removed;
+3. in `submit` mode: syncs **only the files of the changelist**, merges with `p4 resolve -am`, runs `verify` again if that changed anything, and submits. A conflict sends the task back to a session.
+
+A step before each submit, such as a version bump, belongs in the policy. Its files are synced and opened only then, so that a delivery that waits does not keep them from others:
+
+```toml
+[policy.perforce.before_submit]
+command = "python tools/bump_version.py"
+files = ["version.txt"]          # the command must change no others
+```
+
+**When a delivery has to wait** (the server is down, a login expired, the `before_submit` command fails), the task shows as `delivering`, its files stay in its changelist, you get one note, and the worker tries again with a growing delay. Other tasks go on, with two limits: deliveries keep the order in which tasks were checked, and a task that needs a file of a waiting changelist waits for it without losing an attempt. The job does not complete before everything is delivered.
+
+When the server is down or needs a login before a session, no agent starts; the worker tries again.
+
+autopilot never moves files to the default changelist and never deletes a changelist that holds files.
+
+### Limits and warnings
+
+- **Where text files have the Perforce type `text+w`, a plain `p4 sync` can silently overwrite a change that was never opened**, even with `noclobber` (seen on a 2025.2 test server with default settings). `p4 sync -s` kept such changes there. autopilot never runs a plain or forced sync.
+- `verify` sees your own unfinished files too, so passing it does not prove that the submitted state works by itself.
+- An edit that you make to a file **while a session works on that same file** cannot be told apart from the session's.
+- The check of shell commands only catches mistakes; the agents have full permissions. Claude Code runs a tool when its hook times out (a hook that crashes or is missing refuses the tool). Tools that write files in other ways, such as MCP servers, get no hook: the check after the session finds what they leave.
 - For a file that Perforce does not know, "older than the session" goes by its time of last change.
+- Lanes and `--worktree` use git worktrees, so Perforce jobs cannot use them. Log in with `p4 login` before you start; autopilot never tries to log in.
 
 An agent of your own that reads Claude Code's settings format can take the hooks with `hook_args = ["--settings", "{settings}"]`.
-
-Safeguards:
-
-- **The worker creates each task's changelist**, empty. The usual `p4 change -o | p4 change -i` would move every file of your default changelist into it.
-- The session gets the list of files that were open before it started, and rules that forbid reverting, cleaning or submitting anything but its own changelist.
-- The worker asks the server whether the reported changelist is really submitted (or pending), and whether it belongs to the task. **If it holds a file that was open before the session, the task is blocked and you are alerted.** In `submit` mode that check comes after the submit: it tells you, it cannot take it back. The rules are instructions to an agent with full permissions, not a sandbox. Use `changelist` if you want to look first.
-- A task's `verify` command is your best guard: sessions are told to run it before they submit.
-
-Lanes and `--worktree` use git worktrees, so Perforce jobs cannot use them. Log in with `p4 login` before you start; sessions never try to log in.
 
 ## Safeguards
 
@@ -199,7 +232,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 - **Review:** after the task's `verify`, a fresh agent gets the difference and must run `autopilot review approve`. No verdict, a rejection, or files that change during the review mean the task is not accepted.
 - **Delivery:** `deliver` runs after verify and review. If it fails, the task is not done and the next session gets its output. It finds the task and its files in `$AUTOPILOT_TEMP/deliver-$AUTOPILOT_TASK.json` (`files`, `excluded`, `base`, `title`, `result`). Files that were already modified before the task's first session are listed as `excluded`.
 
-`protected`, `review` and `deliver` need a git repository. These checks stop mistakes; they are not a sandbox. An agent with full permissions can run any command.
+`protected`, `review` and `deliver` need a git repository or a Perforce job. In a Perforce job, the task's changelist says what changed. These checks stop mistakes; they are not a sandbox. An agent with full permissions can run any command.
 
 ## Commands
 

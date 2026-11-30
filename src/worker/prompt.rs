@@ -9,8 +9,7 @@ const PLAN: &str = include_str!("../../templates/plan.md");
 const WORK: &str = include_str!("../../templates/work.md");
 const REVIEW: &str = include_str!("../../templates/review.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
-const P4_SUBMIT: &str = include_str!("../../templates/p4-submit.md");
-const P4_CHANGELIST: &str = include_str!("../../templates/p4-changelist.md");
+const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
 /// How many finished tasks a session sees.
 const DONE_SHOWN: usize = 10;
 
@@ -29,6 +28,8 @@ pub struct Session<'a> {
     pub p4_baseline: &'a Path,
     /// The changelist of the task.
     pub p4_changelist: Option<u32>,
+    /// Where the session writes the description of that changelist.
+    pub p4_description: &'a Path,
     pub policy: &'a Policy,
 }
 
@@ -56,6 +57,18 @@ pub fn build(session: &Session) -> String {
                     .p4_changelist
                     .map(|n| n.to_string())
                     .unwrap_or_default(),
+            )
+            .replace(
+                "{{p4_description}}",
+                &session.p4_description.display().to_string(),
+            )
+            .replace(
+                "{{p4_delivery}}",
+                if job.perforce == Delivery::Submit {
+                    "submits it"
+                } else {
+                    "leaves it pending, for the user to submit"
+                },
             )
             .replace(
                 "{{p4_baseline}}",
@@ -144,13 +157,9 @@ pub fn build(session: &Session) -> String {
         (_, Some(task)) if task.kind == Kind::Plan => text.push_str(
             "\n## Perforce\nThis project is in Perforce. Planning changes no files, so make no changelist, and report with `--no-changes`.\n",
         ),
-        (delivery, Some(_)) => {
+        (_, Some(_)) => {
             text.push_str(&fill(P4_COMMON));
-            text.push_str(&fill(if delivery == Delivery::Submit {
-                P4_SUBMIT
-            } else {
-                P4_CHANGELIST
-            }));
+            text.push_str(&fill(P4_REPORT));
         }
     }
 
@@ -186,6 +195,13 @@ pub fn build(session: &Session) -> String {
                     item.id,
                     item.title,
                     one_line(&item.result)
+                );
+            }
+            Status::Delivering => {
+                let _ = writeln!(
+                    text,
+                    "- checked, not delivered yet {}: {} (its files stay in its changelist: leave them)",
+                    item.id, item.title
                 );
             }
             Status::Open | Status::Active if task.is_none_or(|t| t.id != item.id) => {

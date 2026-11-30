@@ -17,6 +17,8 @@ pub struct Workspace {
     pub change: Option<u32>,
     /// A file that is not in Perforce and was last written before this moment is not the session's.
     pub since: SystemTime,
+    /// The task's journal, where a refusal because of another changelist is noted.
+    pub journal: Option<PathBuf>,
 }
 
 /// What Perforce says about a local file.
@@ -50,7 +52,7 @@ pub enum Answer {
 }
 
 /// A path as p4 takes it: these four characters mean something else in a file argument.
-fn spec(path: &Path) -> String {
+pub(super) fn spec(path: &Path) -> String {
     path.to_string_lossy()
         .replace('%', "%25")
         .replace('@', "%40")
@@ -59,8 +61,19 @@ fn spec(path: &Path) -> String {
 }
 
 impl Workspace {
+    /// True when this depot path is open in the session's changelist.
+    pub(super) fn holds(&self, depot: &str) -> Result<bool> {
+        let answer = p4(
+            &self.folder,
+            &self.scratch,
+            &["-ztag", "fstat", "-T", "depotFile,action,change", depot],
+        )?;
+        Ok(field(&answer.output, "action").is_some()
+            && field(&answer.output, "change").map(str::to_string) == self.own())
+    }
+
     /// Runs p4 and returns everything it said.
-    fn say(&self, arguments: &[&str]) -> Result<(bool, String, String)> {
+    pub(super) fn say(&self, arguments: &[&str]) -> Result<(bool, String, String)> {
         let answer = p4(&self.folder, &self.scratch, arguments)?;
         Ok((answer.succeeded, answer.output, answer.errors))
     }
@@ -137,7 +150,20 @@ impl Workspace {
             .context("this session changes no files: it has no changelist")
     }
 
-    fn open_elsewhere(path: &Path, known: &Known) -> Answer {
+    fn open_elsewhere(&self, path: &Path, known: &Known) -> Answer {
+        // Noted, so that a task that needs a file of an earlier delivery can wait for it.
+        if let (Some(journal), Some(number)) = (
+            &self.journal,
+            known.change.as_deref().and_then(|n| n.parse::<u32>().ok()),
+        ) {
+            // A note that cannot be written must not change the answer.
+            let _ = super::check::Journal::update(journal, |journal| {
+                if !journal.refused.contains(&number) {
+                    journal.refused.push(number);
+                }
+                Ok(())
+            });
+        }
         let place = match known.change.as_deref() {
             Some("default") | None => "the default changelist".to_string(),
             Some(number) => format!("changelist {number}"),
@@ -214,7 +240,7 @@ impl Workspace {
                     };
                 }
                 if known.action.is_some() {
-                    return Ok(Self::open_elsewhere(path, &known));
+                    return Ok(self.open_elsewhere(path, &known));
                 }
                 if known.deleted_at_head && known.have.is_none() {
                     return self.check_new(path);
@@ -228,6 +254,12 @@ impl Workspace {
                 self.edit_clean(path, &known)
             }
         }
+    }
+
+    /// Brings one file up to date, if it is not open and not changed: a safe sync replaces nothing else.
+    pub fn sync_safely(&self, path: &Path) -> Result<()> {
+        self.say(&["sync", "-s", &spec(path)])?;
+        Ok(())
     }
 
     /// Opens a file that the server knows and nobody has open.
@@ -286,7 +318,7 @@ impl Workspace {
                 if self.is_ours(&known) {
                     Ok(Answer::Done)
                 } else {
-                    Ok(Self::open_elsewhere(path, &known))
+                    Ok(self.open_elsewhere(path, &known))
                 }
             }
             State::Known(known) if !(known.deleted_at_head && known.have.is_none()) => {
@@ -313,7 +345,7 @@ impl Workspace {
             }
             State::Known(known) if self.is_ours(&known) => return Ok(Answer::Done),
             State::Known(known) if known.action.is_some() => {
-                return Ok(Self::open_elsewhere(path, &known));
+                return Ok(self.open_elsewhere(path, &known));
             }
             State::Known(known) if !(known.deleted_at_head && known.have.is_none()) => {
                 return Ok(Answer::Refused(format!(
@@ -366,7 +398,7 @@ impl Workspace {
                     other.unwrap_or("something else")
                 ))),
             },
-            State::Known(known) if known.action.is_some() => Ok(Self::open_elsewhere(path, &known)),
+            State::Known(known) if known.action.is_some() => Ok(self.open_elsewhere(path, &known)),
             State::Known(_) => match self.unopened_work(path)? {
                 Some(why) => Ok(Answer::Refused(why)),
                 None => self.run_and_confirm(&["delete", "-c", &number, &file], path, &["delete"]),
@@ -388,7 +420,7 @@ impl Workspace {
                 )));
             }
             State::Known(known) if known.action.is_some() => {
-                return Ok(Self::open_elsewhere(to, &known));
+                return Ok(self.open_elsewhere(to, &known));
             }
             State::Known(_) | State::Untracked => {}
         }

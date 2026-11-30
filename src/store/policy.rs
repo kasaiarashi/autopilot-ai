@@ -20,6 +20,25 @@ pub struct Policy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewGate>,
     pub hooks: PolicyHooks,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perforce: Option<PerforcePolicy>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PerforcePolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_submit: Option<BeforeSubmit>,
+}
+
+/// A command that changes some files in each changelist just before it is submitted, such as a version
+/// bump. The files are opened only then, so that a delivery that waits does not keep them from others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeforeSubmit {
+    pub command: String,
+    /// The files that the command changes, from the project folder. It must change no others.
+    pub files: Vec<String>,
 }
 
 impl Policy {

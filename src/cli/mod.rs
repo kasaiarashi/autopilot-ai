@@ -7,6 +7,7 @@ use crate::agents;
 use crate::cleanup;
 use crate::integrate::{self, Outcome};
 use crate::notify::{Level, Note, Notifier};
+use crate::perforce::check;
 use crate::perforce::hook::{self, Reply};
 use crate::perforce::open::{Answer, State};
 use crate::say;
@@ -356,6 +357,22 @@ enum P4Command {
     },
     /// Move or rename a file
     Move { from: PathBuf, to: PathBuf },
+    /// Take a change that this task made without opening the file into its changelist
+    Claim {
+        /// How you know that this task made the change
+        #[arg(long)]
+        why: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Say that an unopened change is not this task's. The file stays as it is
+    Disclaim {
+        /// How you know that this task did not make the change
+        #[arg(long)]
+        why: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Answers a hook of the agent, which it reads from standard input
     #[command(hide = true)]
     Hook,
@@ -1023,6 +1040,22 @@ fn p4(command: P4Command) -> Result<()> {
         P4Command::Move { from, to } => {
             let (from, to) = (full(&from)?, full(&to)?);
             run(&to, workspace.rename(&from, &to))?;
+        }
+        P4Command::Claim { why, files } => {
+            let journal = hook::journal_file().context("this session has no task changelist")?;
+            for file in files {
+                let file = full(&file)?;
+                check::claim(&workspace, &journal, &file, &why)?;
+                say!("{}", ui::ok(format!("claimed {}", file.display())));
+            }
+        }
+        P4Command::Disclaim { why, files } => {
+            let journal = hook::journal_file().context("this session has no task changelist")?;
+            for file in files {
+                let file = full(&file)?;
+                check::disclaim(&journal, &file, &why)?;
+                say!("{}", ui::ok(format!("disclaimed {}", file.display())));
+            }
         }
         P4Command::Hook => {}
     }

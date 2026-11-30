@@ -23,6 +23,13 @@ pub struct Config {
     /// What sessions do in Perforce. Unset: `submit` when the project is in a Perforce workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub perforce: Option<Delivery>,
+    /// What the check for unopened changes looks at, as `p4` file arguments from the project folder.
+    /// Unset: `./...`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub perforce_scopes: Vec<String>,
+    /// How long one preview of that check may take. Unset: 900.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perforce_check_seconds: Option<u64>,
     /// Where job and lane worktrees are made, instead of the autopilot home.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_dir: Option<String>,

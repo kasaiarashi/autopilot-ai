@@ -21,6 +21,9 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 
 # In a Perforce workspace: "submit" (the default), "changelist" (leave it pending) or "off".
 # perforce = "changelist"
+# What the check for unopened changes looks at (default ["./..."]), and how long one preview may take.
+# perforce_scopes = ["Source/..."]
+# perforce_check_seconds = 900
 
 # Where the agents keep temporary files. Default: .autopilot/temp
 # temp_dir = ".autopilot/temp"
@@ -43,6 +46,10 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 # [policy.hooks]
 # before_session = "..."
 # deliver = "..."
+# A step before each Perforce submit; its files are opened only then.
+# [policy.perforce.before_submit]
+# command = "..."
+# files = ["version.txt"]
 
 # [cleanup]
 # keep_sessions = 30

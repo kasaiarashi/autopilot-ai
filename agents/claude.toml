@@ -1,0 +1,7 @@
+name = "claude"
+display = "Claude Code"
+commands = ["claude"]
+# --disallowedTools takes several values, so another flag must follow it.
+args = ["-p", "{prompt}", "--dangerously-skip-permissions", "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "--add-dir", "{job_dir}"]
+model_args = ["--model", "{model}"]
+skill_dir = ".claude/skills"

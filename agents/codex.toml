@@ -1,0 +1,8 @@
+# Experimental: written from the Codex documentation. The model flag is not confirmed there.
+name = "codex"
+display = "OpenAI Codex CLI"
+commands = ["codex"]
+args = ["exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--add-dir", "{job_dir}", "{prompt}"]
+model_args = ["--model", "{model}"]
+skill_dir = ".agents/skills"
+invoke = "$autopilot"

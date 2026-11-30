@@ -1,0 +1,43 @@
+{
+  "title": "Add CSV export",
+  "goal": "Users can export the report page as CSV. Context that a new session needs goes here.",
+  "acceptance": "`npm test` passes and the report page has a working Export button.",
+  "workdir": ".",
+  "agent": "claude",
+  "model": "sonnet",
+  "roles": {
+    "plan": { "agent": "claude", "model": "opus" },
+    "review": { "agent": "agy" }
+  },
+  "fallback": [{ "agent": "agy" }],
+  "rules": ["Do not commit."],
+  "limits": {
+    "max_sessions": 50,
+    "max_hours": 24,
+    "session_minutes": 60,
+    "max_attempts": 3,
+    "max_review_rounds": 3,
+    "max_no_progress": 5,
+    "verify_minutes": 30
+  },
+  "hooks": {
+    "before_session": null,
+    "after_task": null,
+    "after_job": null
+  },
+  "verify": "npm test",
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "Write the CSV serializer",
+      "kind": "work",
+      "details": "Where, what and why.",
+      "acceptance": "Quotes, commas and newlines are escaped, with tests.",
+      "verify": "npm test"
+    },
+    {
+      "title": "Add the Export button",
+      "acceptance": "The button downloads the filtered rows."
+    }
+  ]
+}

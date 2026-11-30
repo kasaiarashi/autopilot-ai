@@ -1,0 +1,7 @@
+# Experimental: written from the GitHub Copilot CLI documentation.
+name = "copilot"
+display = "GitHub Copilot CLI"
+commands = ["copilot"]
+args = ["-p", "{prompt}", "--allow-all", "--no-ask-user", "--add-dir", "{job_dir}"]
+model_args = ["--model", "{model}"]
+skill_dir = ".copilot/skills"

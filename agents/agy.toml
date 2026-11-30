@@ -1,0 +1,6 @@
+name = "agy"
+display = "Antigravity CLI"
+commands = ["agy"]
+args = ["-p", "{prompt}", "--dangerously-skip-permissions", "--add-dir", "{job_dir}"]
+model_args = ["--model", "{model}"]
+skill_dir = ".gemini/config/skills"

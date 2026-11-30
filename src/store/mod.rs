@@ -15,7 +15,9 @@ pub use job::{
     RunningSession, Worktree,
 };
 pub use limits::{AgentLimit, SharedLimits};
-pub use policy::{Policy, PolicyHooks, ReviewGate, require_trust, trust};
+pub use policy::{
+    BeforeSubmit, PerforcePolicy, Policy, PolicyHooks, ReviewGate, require_trust, trust,
+};
 pub use project::{DATA_FOLDER, Project};
 pub use queue::{Kind, NewTask, Queue, Status, Task, is_waiting, lane_name, ready};
 

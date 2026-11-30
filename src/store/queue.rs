@@ -24,6 +24,8 @@ pub enum Status {
     Active,
     /// A session said that the task is done. The worker has not checked that yet.
     Reported,
+    /// Checked, and waiting to be delivered, for example because the server is down.
+    Delivering,
     Done,
     Blocked,
 }
@@ -59,6 +61,10 @@ pub struct Task {
     /// Tasks that must be done (and, from another lane, merged) first.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Tasks whose delivery this one waits for, because it needs a file of theirs. Unlike `depends_on`,
+    /// the lane goes on with other tasks meanwhile.
+    #[serde(default)]
+    pub waits_for: Vec<String>,
     /// The agent of the last session on this task.
     #[serde(default)]
     pub ran_by: String,
@@ -172,7 +178,7 @@ impl Queue {
         self.update(id, |task| {
             if matches!(
                 task.status,
-                Status::Reported | Status::Done | Status::Blocked
+                Status::Reported | Status::Delivering | Status::Done | Status::Blocked
             ) {
                 bail!("task '{}' is already finished", task.id);
             }
@@ -187,6 +193,7 @@ impl Queue {
         self.update(id, |task| {
             task.status = Status::Open;
             task.changelist = None;
+            task.waits_for.clear();
             task.attempts = 0;
             task.result.clear();
             if !note.is_empty() {
@@ -224,7 +231,7 @@ pub fn lane_name(name: &str) -> Result<String> {
 pub fn is_waiting(task: &Task) -> bool {
     matches!(
         task.status,
-        Status::Open | Status::Active | Status::Reported
+        Status::Open | Status::Active | Status::Reported | Status::Delivering
     )
 }
 
@@ -238,6 +245,16 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
             lanes.push(&task.lane);
         }
     }
+    let find_task = |id: &String| tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id));
+    let delivering = |id: &String| find_task(id).is_some_and(|t| t.status == Status::Delivering);
+    // A task that waits for a delivery is passed over: the queue goes on without it.
+    let passed_over = |task: &Task| {
+        task.depends_on.iter().any(delivering)
+            || task
+                .waits_for
+                .iter()
+                .any(|id| find_task(id).is_some_and(|t| t.status != Status::Done))
+    };
     let satisfied = |task: &Task, id: &String| {
         let Some(needed) = tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id)) else {
             return true;
@@ -252,8 +269,11 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
     lanes
         .into_iter()
         .filter_map(|lane| {
-            let find =
-                |wanted: &dyn Fn(&Task) -> bool| tasks.iter().find(|t| t.lane == lane && wanted(t));
+            let find = |wanted: &dyn Fn(&Task) -> bool| {
+                tasks
+                    .iter()
+                    .find(|t| t.lane == lane && wanted(t) && !passed_over(t))
+            };
             find(&|t| t.status == Status::Active)
                 .or_else(|| find(&|t| t.status == Status::Open && t.priority))
                 .or_else(|| find(&|t| t.status == Status::Open))
@@ -344,6 +364,7 @@ fn build(existing: &[Task], new: NewTask) -> Result<Task> {
         model: named(new.model),
         lane: lane_name(&new.lane)?,
         depends_on,
+        waits_for: Vec::new(),
         ran_by: String::new(),
         changelist: None,
         session: 0,
@@ -407,6 +428,40 @@ mod tests {
         assert_eq!(ready_ids(&queue, &[]), ["T1"]);
         queue.finish("T1", Status::Done, "ok").unwrap();
         assert_eq!(ready_ids(&queue, &[]), ["T3"]);
+    }
+
+    #[test]
+    fn a_waiting_delivery_does_not_hold_the_other_tasks() {
+        let (_dir, queue) = queue();
+        queue.add(named("first")).unwrap();
+        queue
+            .add(NewTask {
+                depends_on: vec!["T1".into()],
+                ..named("needs the first")
+            })
+            .unwrap();
+        queue.add(named("needs a file of the first")).unwrap();
+        queue.add(named("free")).unwrap();
+        queue
+            .update("T3", |t| {
+                t.waits_for = vec!["T1".into()];
+                Ok(())
+            })
+            .unwrap();
+        queue
+            .update("T1", |t| {
+                t.status = Status::Delivering;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ready_ids(&queue, &[]), ["T4"]);
+        queue
+            .update("T1", |t| {
+                t.status = Status::Done;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ready_ids(&queue, &[]), ["T2"]);
     }
 
     #[test]

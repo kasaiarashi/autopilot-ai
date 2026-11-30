@@ -51,7 +51,8 @@ pub fn root(folder: &Path) -> Result<std::path::PathBuf> {
         .into())
 }
 
-fn mark(path: &Path) -> String {
+/// A mark of a file's content: it changes when the content does.
+pub(crate) fn mark(path: &Path) -> String {
     match std::fs::read(path) {
         Ok(bytes) => {
             // FNV-1a over the content. It only has to notice change, not resist an attack.

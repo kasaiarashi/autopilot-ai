@@ -111,8 +111,20 @@ fn main() {
             old_jobs_can_be_cleaned_and_removed,
         ),
         (
-            "perforce_sessions_submit_and_are_checked",
-            perforce_sessions_submit_and_are_checked,
+            "perforce_tasks_are_submitted_by_autopilot",
+            perforce_tasks_are_submitted_by_autopilot,
+        ),
+        (
+            "perforce_unopened_changes_are_held",
+            perforce_unopened_changes_are_held,
+        ),
+        (
+            "perforce_deliveries_wait_their_turn",
+            perforce_deliveries_wait_their_turn,
+        ),
+        (
+            "perforce_others_changes_are_merged_or_sent_back",
+            perforce_others_changes_are_merged_or_sent_back,
         ),
         (
             "perforce_changelists_can_stay_pending",
@@ -293,7 +305,7 @@ fn fake_agent(arguments: &[String]) -> i32 {
             report(&["task", "done", &task, "--result", "resolved"]);
         }
         // The commands of templates/p4-*.md, as an agent would run them.
-        "p4-submit" | "p4-pending" | "p4-lie" | "p4-grab" => {
+        "p4-pending" | "p4-grab" => {
             assert!(
                 prompt.contains("## Perforce"),
                 "the prompt explains Perforce"
@@ -322,39 +334,75 @@ fn fake_agent(arguments: &[String]) -> i32 {
                 // A careless agent takes the user's file along.
                 p4(&folder, &["reopen", "-c", &number, "user.txt"]);
             }
-            let number = if behaviour == "p4-lie" || behaviour == "p4-pending" {
-                number
-            } else {
-                let output = p4(&folder, &["submit", "-c", &number]);
-                final_number(&output, &number)
-            };
-            report(&[
-                "task",
-                "done",
-                &task,
-                "--result",
-                "done",
-                "--changelist",
-                &number,
-            ]);
+            report_change(&report, &task, &number);
         }
-        // Submits the changelist that the session before left pending.
-        "p4-finish" => {
-            assert!(prompt.contains("is pending, not submitted"), "{prompt}");
-            // The same changelist as the session before, with its file still in it.
+        // Edits a file through autopilot and describes the change.
+        "p4-edit" => {
+            report(&["p4", "edit", "a.txt"]);
+            writable(&folder.join("a.txt"));
+            append(&folder.join("a.txt"), &format!("changed by {task}"));
+            let description = prompt
+                .split('`')
+                .find(|part| part.ends_with(&format!("description-{task}.txt")))
+                .expect("the prompt names the description file");
+            let text = format!(
+                "feat(test): work of {task}\n\nWhy it was done.\n\nCo-Authored-By: A Model <m@example.invalid>\n"
+            );
+            fs::write(description, text).unwrap();
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        "p4-new" => {
+            fs::write(format!("new-{task}.txt"), "new\n").unwrap();
+            report(&["p4", "add", &format!("new-{task}.txt")]);
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        // Needs a file that an earlier delivery holds.
+        "p4-wants-a" => {
+            let program = std::env::var("AUTOPILOT_BIN").unwrap();
+            let refused = Command::new(program)
+                .args(["p4", "edit", "a.txt"])
+                .output()
+                .unwrap();
+            assert!(!refused.status.success(), "{refused:?}");
+            report(&["task", "block", &task, "--reason", "a.txt is taken"]);
+        }
+        // Makes a file with a "tool" and forgets to open it.
+        "p4-forgets" => {
+            fs::write("stray.txt", "made by a tool\n").unwrap();
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        "p4-claims" => {
+            assert!(prompt.contains("without being open"), "{prompt}");
+            let program = std::env::var("AUTOPILOT_BIN").unwrap();
+            // The user's file differed before: it is never the task's.
+            let refused = Command::new(program)
+                .args(["p4", "claim", "--why", "mine now", "private.txt"])
+                .output()
+                .unwrap();
+            assert!(!refused.status.success(), "{refused:?}");
+            report(&["p4", "claim", "--why", "my tool made it", "stray.txt"]);
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        // While this session works, someone else submits a change of the same file.
+        "p4-merges" | "p4-conflicts" => {
+            report(&["p4", "edit", "lines.txt"]);
+            writable(&folder.join("lines.txt"));
+            let text = fs::read_to_string("lines.txt").unwrap();
+            fs::write("lines.txt", text.replace("seven", "seven, mine")).unwrap();
+            let theirs = if behaviour == "p4-merges" {
+                LINES.replace("one", "one, theirs")
+            } else {
+                LINES.replace("seven", "seven, theirs")
+            };
+            someone_submits(home.parent().unwrap(), &[], "lines.txt", &theirs);
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        // Sorts out the conflict that the delivery left.
+        "p4-resolves" => {
+            assert!(prompt.contains("conflict with yours"), "{prompt}");
             let number = given_changelist(&prompt);
-            assert!(p4(&folder, &["opened", "-c", &number]).contains("a.txt"));
-            let output = p4(&folder, &["submit", "-c", &number]);
-            let number = final_number(&output, &number);
-            report(&[
-                "task",
-                "done",
-                &task,
-                "--result",
-                "done",
-                "--changelist",
-                &number,
-            ]);
+            p4(&folder, &["resolve", "-ay", "-c", &number]);
+            report_change(&report, &task, &number);
         }
         // What Claude Code does with the settings it is given: it runs the hook command around each write.
         "p4-hooked" => {
@@ -557,6 +605,57 @@ fn with_input(command: &mut Command, input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+
+fn report_change(report: &impl Fn(&[&str]), task: &str, number: &str) {
+    report(&[
+        "task",
+        "done",
+        task,
+        "--result",
+        "done",
+        "--changelist",
+        number,
+    ]);
+}
+
+/// A second workspace submits a new revision of a file. `environment` is added to this process's.
+fn someone_submits(base: &Path, environment: &[(&str, String)], name: &str, text: &str) {
+    let root = base.join("someone");
+    fs::create_dir_all(&root).unwrap();
+    let theirs = |arguments: &[&str]| {
+        let mut command = Command::new("p4");
+        command
+            .args(arguments)
+            .current_dir(&root)
+            .envs(environment.iter().map(|(k, v)| (k, v)))
+            .env("P4CLIENT", "someone")
+            .env("PWD", &root);
+        command
+    };
+    let form = format!(
+        "Client: someone\nRoot: {}\nView:\n\t//depot/... //someone/...\n",
+        root.display()
+    );
+    assert!(
+        with_input(&mut theirs(&["client", "-i"]), &form)
+            .status
+            .success()
+    );
+    for arguments in [
+        vec!["sync", name],
+        vec!["edit", name],
+        vec!["submit", "-d", "theirs", name],
+    ] {
+        if arguments[0] == "submit" {
+            writable(&root.join(name));
+            fs::write(root.join(name), text).unwrap();
+        }
+        let output = theirs(&arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+}
+
 /// "**Your changelist is 12.**"
 fn given_changelist(prompt: &str) -> String {
     prompt
@@ -564,16 +663,6 @@ fn given_changelist(prompt: &str) -> String {
         .nth(1)
         .and_then(|rest| rest.split('.').next())
         .expect("the prompt names the changelist")
-        .to_string()
-}
-
-/// "Change 3 submitted." or "Change 3 renamed change 5 and submitted."
-fn final_number(output: &str, old: &str) -> String {
-    output
-        .split("renamed change ")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .unwrap_or(old)
         .to_string()
 }
 
@@ -1431,45 +1520,100 @@ fn a_project_file_cannot_take_over() {
     assert!(rig.calls().is_empty());
 }
 
-fn perforce_sessions_submit_and_are_checked() {
+/// A workspace with a few more files, and a file of the user's that Perforce does not know.
+fn p4_rig() -> Option<Rig> {
     let mut rig = Rig::new();
     if !rig.with_perforce() {
         println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
-        return;
+        return None;
     }
-    // Nothing is said about Perforce: the workspace is recognised, and submit is the default there.
-    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a" }, { "title": "b" }] }));
-    assert_eq!(job.load_job().unwrap().perforce, Delivery::Submit);
-    assert!(
-        job.load_job().unwrap().worktree.is_none(),
-        "it works in place"
-    );
-    // The second session says "submitted" while its changelist is still pending.
-    rig.script(&[
-        "fake p4-submit",
-        "fake p4-lie",
-        "fake p4-finish",
-        "fake complete",
-    ]);
-    assert_eq!(rig.run(&job), JobStatus::Completed);
-    let all = tasks(&job);
-    assert_eq!((all[0].attempts, all[1].attempts), (0, 1), "{all:?}");
-    assert!(all[1].last_failure.contains("is pending, not submitted"));
-    for task in &all {
-        let number = task.changelist.expect("a number").to_string();
-        let change = rig.p4(&["-ztag", "change", "-o", &number]);
-        assert_eq!(tagged(&change, "Status"), "submitted");
+    let seed = new_change(&rig, "more files");
+    for (name, text) in [("lines.txt", LINES), ("version.txt", "1\n")] {
+        fs::write(rig.project.join(name), text).unwrap();
+        rig.p4(&["add", "-c", &seed, name]);
     }
-    let depot = rig.p4(&["print", "-q", "//depot/a.txt"]);
-    assert!(depot.contains("changed by T1") && depot.contains("changed by T2"));
-    // The user's work was neither submitted nor touched.
+    rig.p4(&["submit", "-c", &seed]);
+    fs::write(rig.project.join("private.txt"), "the user's notes\n").unwrap();
+    Some(rig)
+}
+
+fn the_user_is_untouched(rig: &Rig) {
     assert!(
         rig.p4(&["opened"])
             .contains("user.txt#1 - edit default change")
     );
+    assert_eq!(
+        rig.p4(&["opened"])
+            .lines()
+            .filter(|line| line.contains("default change"))
+            .count(),
+        1
+    );
     assert_eq!(rig.p4(&["print", "-q", "//depot/user.txt"]).trim(), "first");
     let user = fs::read_to_string(rig.project.join("user.txt")).unwrap();
     assert_eq!(user, "the user's edit\n");
+    let notes = fs::read_to_string(rig.project.join("private.txt")).unwrap();
+    assert_eq!(notes, "the user's notes\n");
+}
+
+fn depot(rig: &Rig, name: &str) -> String {
+    rig.p4(&["print", "-q", &format!("//depot/{name}")])
+        .replace('\r', "")
+}
+
+fn description(rig: &Rig, change: u32) -> String {
+    rig.p4(&["-ztag", "describe", "-s", &change.to_string()])
+        .replace('\r', "")
+}
+
+/// A `[policy]` for the rig's project, trusted.
+fn trust_policy(rig: &Rig, policy: &str) {
+    rig.ok(&["init"]);
+    fs::write(rig.project.join(".autopilot").join("config.toml"), policy).unwrap();
+    rig.ok(&["trust"]);
+}
+
+fn perforce_tasks_are_submitted_by_autopilot() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    // The step before each submit raises a number, as a version bump does.
+    let bump = if cfg!(windows) {
+        "echo bumped>> version.txt"
+    } else {
+        "echo bumped >> version.txt"
+    };
+    trust_policy(
+        &rig,
+        &format!(
+            "[policy.perforce.before_submit]\ncommand = \"{bump}\"\nfiles = [\"version.txt\"]\n"
+        ),
+    );
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a" }, { "title": "b" }] }));
+    assert_eq!(job.load_job().unwrap().perforce, Delivery::Submit);
+    rig.script(&["fake p4-edit", "fake p4-new", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let all = tasks(&job);
+    assert_eq!((all[0].attempts, all[1].attempts), (0, 0), "{all:?}");
+    let first = description(&rig, all[0].changelist.unwrap());
+    assert!(first.contains("status submitted"), "{first}");
+    assert!(first.contains("feat(test): work of T1"), "{first}");
+    assert!(
+        first.contains("version.txt") && first.contains("a.txt"),
+        "{first}"
+    );
+    assert!(!first.contains("Co-Authored-By"), "{first}");
+    // Without a description file, the task's title and result describe the change.
+    let second = description(&rig, all[1].changelist.unwrap());
+    assert!(
+        second.contains("desc b") && second.contains("version.txt"),
+        "{second}"
+    );
+    assert!(depot(&rig, "a.txt").contains("changed by T1"));
+    assert_eq!(depot(&rig, "new-T2.txt"), "new\n");
+    assert_eq!(depot(&rig, "version.txt").matches("bumped").count(), 2);
+    assert_eq!(rig.p4(&["changes", "-s", "pending"]).trim(), "");
+    the_user_is_untouched(&rig);
 
     // Lanes need git worktrees, which Perforce cannot use.
     let plan = rig.home.join("lanes.json");
@@ -1480,6 +1624,136 @@ fn perforce_sessions_submit_and_are_checked() {
     .unwrap();
     let output = rig.autopilot(&["job", "create", "--from", plan.to_str().unwrap()]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("works in place"));
+}
+
+fn perforce_unopened_changes_are_held() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-forgets", "fake p4-claims", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let task = &tasks(&job)[0];
+    assert_eq!(task.attempts, 1, "{task:?}");
+    assert!(
+        task.last_failure.contains("stray.txt"),
+        "{}",
+        task.last_failure
+    );
+    assert!(!task.last_failure.contains("private.txt"));
+    let submitted = description(&rig, task.changelist.unwrap());
+    assert!(submitted.contains("stray.txt"), "{submitted}");
+    assert_eq!(depot(&rig, "stray.txt"), "made by a tool\n");
+    the_user_is_untouched(&rig);
+}
+
+fn perforce_deliveries_wait_their_turn() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    // A step before the submit that fails while `hold` exists, as a closed server or gate would.
+    let gate = if cfg!(windows) {
+        "if exist ..\\hold (exit 1)"
+    } else {
+        "test ! -e ../hold"
+    };
+    trust_policy(
+        &rig,
+        &format!("[policy.perforce.before_submit]\ncommand = '{gate}'\nfiles = []\n"),
+    );
+    let hold = rig.project.parent().unwrap().join("hold");
+    fs::write(&hold, "x").unwrap();
+    let job = rig.create(serde_json::json!({
+        "tasks": [{ "title": "a" }, { "title": "b" }, { "title": "needs a.txt" }]
+    }));
+    rig.script_for("T1", &["fake p4-edit"]);
+    rig.script_for("T2", &["fake p4-new"]);
+    rig.script_for("T3", &["fake p4-wants-a", "fake p4-edit"]);
+    rig.script_for("", &["fake complete"]);
+    rig.ok(&["start", &job.id]);
+    // The queue goes on: the second task is checked too, and the third finds its file taken.
+    wait_until("the third task to wait", || {
+        tasks(&job)[2].waits_for == ["T1"]
+    });
+    wait_until("the wait", || {
+        job.load_state().unwrap().status == JobStatus::Waiting
+    });
+    let all = tasks(&job);
+    assert_eq!(
+        (all[0].status, all[1].status, all[2].status),
+        (Status::Delivering, Status::Delivering, Status::Open),
+        "{all:?}"
+    );
+    assert_eq!(all[2].attempts, 0);
+    assert!(!depot(&rig, "a.txt").contains("changed by"));
+    assert_eq!(rig.calls().len(), 3, "no review while deliveries wait");
+
+    fs::remove_file(&hold).unwrap();
+    wait_until("the end", || !job.is_running());
+    assert_eq!(job.load_state().unwrap().status, JobStatus::Completed);
+    let all = tasks(&job);
+    assert!(
+        all.iter()
+            .all(|t| t.status == Status::Done && t.attempts == 0),
+        "{all:?}"
+    );
+    // First checked, first delivered.
+    let numbers: Vec<u32> = all.iter().map(|t| t.changelist.unwrap()).collect();
+    assert!(
+        numbers[0] < numbers[1] && numbers[1] < numbers[2],
+        "{numbers:?}"
+    );
+    let a = depot(&rig, "a.txt");
+    assert!(
+        a.contains("changed by T1") && a.contains("changed by T3"),
+        "{a}"
+    );
+    let events = fs::read_to_string(job.events_file()).unwrap();
+    assert_eq!(
+        events.matches("task T1 is not delivered yet").count(),
+        1,
+        "{events}"
+    );
+    the_user_is_untouched(&rig);
+}
+
+fn perforce_others_changes_are_merged_or_sent_back() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    // The check runs again after a merge: it leaves a line each time.
+    let verify = if cfg!(windows) {
+        "echo checked>> ..\\checks.txt"
+    } else {
+        "echo checked >> ../checks.txt"
+    };
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "verify": verify }] }));
+    rig.script(&["fake p4-merges", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let merged = depot(&rig, "lines.txt");
+    assert!(
+        merged.contains("one, theirs") && merged.contains("seven, mine"),
+        "{merged}"
+    );
+    let checks = rig.project.parent().unwrap().join("checks.txt");
+    assert_eq!(fs::read_to_string(&checks).unwrap().lines().count(), 2);
+    the_user_is_untouched(&rig);
+
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-conflicts", "fake p4-resolves", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let task = &tasks(&job)[0];
+    assert_eq!(task.attempts, 1);
+    assert!(
+        task.last_failure.contains("conflict with yours"),
+        "{}",
+        task.last_failure
+    );
+    assert!(depot(&rig, "lines.txt").contains("seven, mine"));
+    the_user_is_untouched(&rig);
 }
 
 fn perforce_changelists_can_stay_pending() {
@@ -1897,40 +2171,9 @@ impl Depot {
         fs::read_to_string(self.rig.project.join(name)).unwrap()
     }
 
-    /// A second workspace submits a new revision of a file.
     fn someone_submits(&self, name: &str, text: &str) {
-        let root = self.rig.home.parent().unwrap().join("someone");
-        fs::create_dir_all(&root).unwrap();
-        let theirs = |arguments: &[&str]| {
-            let mut command = self.rig.p4_command(arguments);
-            command
-                .env("P4CLIENT", "someone")
-                .env("PWD", &root)
-                .current_dir(&root);
-            command
-        };
-        let form = format!(
-            "Client: someone
-Root: {}
-View:
-	//depot/... //someone/...
-",
-            root.display()
-        );
-        assert!(
-            with_input(&mut theirs(&["client", "-i"]), &form)
-                .status
-                .success()
-        );
-        let run = |arguments: &[&str]| {
-            let output = theirs(arguments).output().unwrap();
-            assert!(output.status.success(), "{arguments:?}: {output:?}");
-        };
-        run(&["sync", &format!("//depot/{name}")]);
-        run(&["edit", name]);
-        writable(&root.join(name));
-        fs::write(root.join(name), text).unwrap();
-        run(&["submit", "-d", "theirs", &format!("//depot/{name}")]);
+        let base = self.rig.home.parent().unwrap();
+        someone_submits(base, &self.rig.environment, name, text);
     }
 
     /// What the user had is as it was.

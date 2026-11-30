@@ -1,6 +1,7 @@
 //! The worker: it schedules fresh agent sessions until the job is complete, needs the user, or reaches a
 //! limit. Tasks of one lane run one after another; different lanes run at the same time.
 
+mod deliver;
 pub mod detach;
 pub mod guard;
 mod lanes;
@@ -21,7 +22,7 @@ use crate::store::{
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use limit::Limit;
-use session::{Chosen, Outcome, Phase, Place, Shared, Spec, remove_if_present, stamp};
+use session::{Chosen, Held, Outcome, Phase, Place, Shared, Spec, remove_if_present, stamp};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
@@ -48,13 +49,24 @@ impl Finish {
     }
 }
 
-/// A `before_session` hook that fails. No agent session starts before the next try is due.
+/// Something that a session needs is not there: a `before_session` hook fails, or Perforce does not
+/// answer. No agent session starts before the next try is due.
 struct HookOutage {
+    title: &'static str,
     /// The session number of the latest failed try.
     session: u32,
     delay_seconds: u64,
     next_try: Instant,
     next_try_at: DateTime<Local>,
+}
+
+/// A delivery that waits is tried again after a growing delay.
+#[derive(Default)]
+struct DeliveryRetry {
+    delay_seconds: u64,
+    next_try: Option<Instant>,
+    /// The first delivery stands behind a blocked task, so only the user can move it.
+    stuck: Option<String>,
 }
 
 /// How much of a hook's output goes into the note. Its end says what went wrong.
@@ -110,6 +122,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         backoff: HashMap::new(),
         retry_at: HashMap::new(),
         hook_outage: None,
+        delivery: DeliveryRetry::default(),
         sender,
         receiver,
         waiting_note: false,
@@ -177,8 +190,9 @@ struct Worker {
     /// The growing delay of a lane whose sessions fail fast.
     backoff: HashMap<String, u64>,
     retry_at: HashMap<String, Instant>,
-    /// Set while a `before_session` hook fails.
+    /// Set while a `before_session` hook fails or Perforce is not ready.
     hook_outage: Option<HookOutage>,
+    delivery: DeliveryRetry,
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
     waiting_note: bool,
@@ -281,6 +295,11 @@ impl Worker {
             self.save_state()?;
         }
 
+        // Between sessions, so that no session works in the folder during a sync or a submit.
+        if self.state.running.is_empty() {
+            self.deliver_waiting()?;
+        }
+
         let queue = shared.dir.queue();
         let tasks = queue.tasks()?;
         let candidates: Vec<Task> = ready(&tasks, |lane| self.state.lanes.contains_key(lane))
@@ -350,6 +369,21 @@ impl Worker {
             return Ok(None);
         }
         let tasks = queue.tasks()?;
+        if tasks.iter().any(|t| t.status == Status::Delivering) {
+            if let Some(first) = &self.delivery.stuck {
+                return Ok(Some(self.unfinished(&format!(
+                    "finished tasks cannot be delivered before the blocked task {first}"
+                ))?));
+            }
+            // A delivery that just succeeded has freed other tasks: the next round sees them.
+            if self.delivery.next_try.is_some() {
+                let current = "waiting to deliver finished tasks".to_string();
+                if self.state.status != JobStatus::Waiting || self.state.current != current {
+                    self.set_status(JobStatus::Waiting, &current)?;
+                }
+            }
+            return Ok(None);
+        }
         if tasks.iter().any(is_waiting) {
             return Ok(Some(self.unfinished(
                 "the remaining tasks wait for work that is blocked or not merged",
@@ -366,6 +400,51 @@ impl Worker {
             Choice::Limited(until) => self.wait_for_limit(until)?,
         }
         Ok(None)
+    }
+
+    /// Tries the first delivery that waits, when its try is due.
+    fn deliver_waiting(&mut self) -> Result<()> {
+        let shared = self.shared.clone();
+        if shared.stop_requested() || self.delivery.next_try.is_some_and(|at| at > Instant::now()) {
+            return Ok(());
+        }
+        let mut first: Option<(u64, Task)> = None;
+        for task in shared.dir.queue().tasks()? {
+            if task.status != Status::Delivering {
+                continue;
+            }
+            let file = deliver::journal_file(&shared, &task.id);
+            let place = crate::perforce::check::Journal::load(&file)?.queued;
+            if first.as_ref().is_none_or(|(found, _)| place < *found) {
+                first = Some((place, task));
+            }
+        }
+        let Some((_, task)) = first else {
+            self.delivery = DeliveryRetry::default();
+            return Ok(());
+        };
+        let place = lanes::main_place(&shared.job, self.state.sessions);
+        let result = deliver::deliver(&shared, &place, &task)?;
+        self.delivery.stuck = match &result {
+            deliver::Outcome::Behind { first, stuck: true } => Some(first.clone()),
+            _ => None,
+        };
+        let mut outcome = Outcome::default();
+        shared.settle(&task, &place, result, &mut outcome)?;
+        if outcome.deferred {
+            let timing = &shared.config.worker;
+            let delay = match self.delivery.delay_seconds {
+                0 => timing.backoff_start_seconds,
+                previous => (previous * 2).min(timing.backoff_max_seconds),
+            };
+            self.delivery.delay_seconds = delay;
+            self.delivery.next_try = Some(Instant::now() + Duration::from_secs(delay));
+        } else {
+            self.delivery = DeliveryRetry::default();
+            self.no_progress = 0;
+            self.state.no_progress = 0;
+        }
+        self.save_state()
     }
 
     fn start(
@@ -485,8 +564,8 @@ impl Worker {
         if let Some(reason) = &outcome.fatal {
             return Ok(Some(Finish::new(JobStatus::Failed, reason.clone())));
         }
-        if let Some(failure) = &outcome.hook_failed {
-            self.hook_failed(outcome.number, failure)?;
+        if let Some(held) = &outcome.held {
+            self.session_held(outcome.number, held)?;
             return Ok(None);
         }
         // An older session of another lane says nothing about the hook after its latest failure.
@@ -524,7 +603,7 @@ impl Worker {
         }
 
         // Progress is a task that is done (and verified) or that now waits for the user.
-        if outcome.done > 0 || outcome.blocked > 0 {
+        if outcome.done > 0 || outcome.blocked > 0 || outcome.deferred {
             self.no_progress = 0;
         } else {
             self.no_progress += 1;
@@ -567,9 +646,10 @@ impl Worker {
         Ok(None)
     }
 
-    /// A try that a hook refused costs no session, attempt or number. The first one of an outage sends a
-    /// note; the delay before the next try grows.
-    fn hook_failed(&mut self, number: u32, failure: &str) -> Result<()> {
+    /// A try that could not start a session costs no session, attempt or number. The first one of an
+    /// outage sends a note; the delay before the next try grows.
+    fn session_held(&mut self, number: u32, held: &Held) -> Result<()> {
+        let failure = held.detail.as_str();
         let shared = self.shared.clone();
         self.sessions = self.sessions.saturating_sub(1);
         if number == self.state.sessions {
@@ -591,20 +671,22 @@ impl Worker {
         };
         let wait = chrono::Duration::from_std(next_try.saturating_duration_since(now))?;
         self.hook_outage = Some(HookOutage {
+            title: held.title,
             session: number,
             delay_seconds: delay,
             next_try,
             next_try_at: Local::now() + wait,
         });
         shared.log(&format!(
-            "the before_session hook failed: no agent started. Next try in {}",
+            "{}: no agent started. Next try in {}",
+            held.title,
             crate::ui::duration(delay)
         ));
         if first {
             let skip = failure.chars().count().saturating_sub(HOOK_NOTE_CHARS);
             shared.notify(
                 Level::Error,
-                "the before_session hook failed",
+                held.title,
                 vec![
                     "No agent session starts until it succeeds. The worker keeps trying, with a growing delay."
                         .to_string(),
@@ -620,7 +702,8 @@ impl Worker {
             return Ok(());
         };
         let current = format!(
-            "the before_session hook failed; trying again at {}",
+            "{}; trying again at {}",
+            outage.title,
             outage.next_try_at.format("%H:%M:%S")
         );
         if self.state.status != JobStatus::Waiting || self.state.current != current {

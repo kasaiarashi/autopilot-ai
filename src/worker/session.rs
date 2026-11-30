@@ -1,6 +1,7 @@
 //! What one session does from start to end. Sessions of different lanes run at the same time, each on its
 //! own thread. They report an `Outcome`; the scheduler alone decides what happens to the job.
 
+use super::deliver::{self, Prepared};
 use super::guard;
 use super::limit::{self, Limit};
 use super::process::{self, End, Output};
@@ -9,7 +10,8 @@ use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
 use crate::git;
 use crate::notify::{Level, Note, Notifier};
-use crate::perforce::{self, Verdict, hook};
+use crate::perforce::submit::At;
+use crate::perforce::{self, hook, submit};
 use crate::store::{self, Config, Delivery, Home, Job, JobDir, Kind, Status, Task};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, TimeZone};
@@ -220,14 +222,27 @@ impl Shared {
         place: &Place,
         task: Option<&str>,
     ) -> Result<(End, String)> {
+        self.run_shell_with(name, line, place, task, &[])
+    }
+
+    fn run_shell_with(
+        &self,
+        name: &str,
+        line: &str,
+        place: &Place,
+        task: Option<&str>,
+        extra: &[(String, OsString)],
+    ) -> Result<(End, String)> {
         let id = task.unwrap_or("job");
         let base = format!("{name}-{id}-{:04}", place.number);
         let output = self.dir.logs_dir().join(format!("{base}.out"));
         let errors = self.dir.logs_dir().join(format!("{base}.err"));
+        let mut environment = self.environment(task, &place.lane, place.number)?;
+        environment.extend(extra.iter().cloned());
         let running = process::spawn(
             self.guarded(process::shell_command(line)),
             &place.folder,
-            &self.environment(task, &place.lane, place.number)?,
+            &environment,
             Output::File(&output),
             &errors,
         )?;
@@ -236,6 +251,84 @@ impl Shared {
         let text = format!("{}\n{}", limit::tail(&output), limit::tail(&errors));
         self.log(&format!("{name} ({id}): {}", end.describe()));
         Ok((end, last_chars(text.trim(), FAILURE_TAIL_CHARS)))
+    }
+
+    pub fn at<'a>(&'a self, place: &'a Place) -> At<'a> {
+        At {
+            folder: &place.folder,
+            scratch: &self.job.temp,
+        }
+    }
+
+    /// Blocks a task for the user.
+    pub fn block(&self, id: &str, why: &str, event: &str) -> Result<()> {
+        self.dir.queue().update(id, |t| {
+            t.status = Status::Blocked;
+            t.result = why.to_string();
+            Ok(())
+        })?;
+        self.log(&format!("task {id} blocked: {why}"));
+        self.notify(
+            Level::Error,
+            &format!("task {id}: {event}"),
+            vec![why.to_string()],
+        );
+        Ok(())
+    }
+
+    /// What follows from a delivery, after the session or on a later try.
+    pub fn settle(
+        &self,
+        task: &Task,
+        place: &Place,
+        result: deliver::Outcome,
+        outcome: &mut Outcome,
+    ) -> Result<()> {
+        use deliver::Outcome as Delivery;
+        let waiting = match result {
+            Delivery::Done => {
+                let now = self.dir.queue().get(&task.id)?;
+                if self.accept(&now, place)? {
+                    outcome.done = 1;
+                }
+                return Ok(());
+            }
+            Delivery::Waiting(why) => why,
+            Delivery::Behind { first, .. } => format!("{first} is delivered first"),
+            Delivery::Failed(why) => {
+                if self.count_failure(&task.id, &why)? {
+                    outcome.blocked = 1;
+                }
+                return Ok(());
+            }
+            Delivery::Blocked(why) => {
+                self.block(&task.id, &why, "its delivery needs you")?;
+                outcome.blocked = 1;
+                return Ok(());
+            }
+        };
+        outcome.deferred = true;
+        // One note when the wait begins, not one for each try.
+        if task.status != Status::Delivering {
+            self.dir.queue().update(&task.id, |t| {
+                t.status = Status::Delivering;
+                Ok(())
+            })?;
+            self.log(&format!(
+                "task {} waits to be delivered: {waiting}",
+                task.id
+            ));
+            self.notify(
+                Level::Warning,
+                &format!("task {} is not delivered yet", task.id),
+                vec![
+                    task.title.clone(),
+                    waiting,
+                    "Its files stay in its changelist. The worker tries again.".to_string(),
+                ],
+            );
+        }
+        Ok(())
     }
 
     /// Records a failed attempt. Returns true when the task has no attempts left and is now blocked.
@@ -326,6 +419,12 @@ pub struct Spec {
     pub was_open: bool,
 }
 
+/// Why no session can run now. It is tried again later.
+pub struct Held {
+    pub title: &'static str,
+    pub detail: String,
+}
+
 #[derive(Default)]
 pub struct Outcome {
     pub number: u32,
@@ -343,10 +442,12 @@ pub struct Outcome {
     pub added: usize,
     pub completion: Option<String>,
     pub limit: Option<Limit>,
-    /// A `before_session` hook failed, so no agent started. How it ended and what it said.
-    pub hook_failed: Option<String>,
-    /// An agent session got past its `before_session` hooks.
+    /// What a session needs is not there, so no agent started.
+    pub held: Option<Held>,
+    /// An agent session got past everything that can hold one.
     pub hooks_passed: bool,
+    /// The task waits for a delivery: no failure, and no standstill either.
+    pub deferred: bool,
     /// The worker cannot go on.
     pub fatal: Option<String>,
 }
@@ -381,27 +482,88 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
         .command
         .clone()
         .context("a command task has no command")?;
+    let place = &spec.place;
     let queue = shared.dir.queue();
+    let perforce_task = match shared.job.perforce {
+        Delivery::Off => None,
+        _ => match deliver::prepare(shared, place, task) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                hold_for_perforce(shared, spec, outcome, &error)?;
+                return Ok(());
+            }
+        },
+    };
+    let baselines = if shared.config.policy.guards() {
+        Some(Baselines::take(shared, place, Some(&task.id))?)
+    } else {
+        None
+    };
+    let mut extra = Vec::new();
+    if let Some(prepared) = &perforce_task {
+        // So that the command can use `autopilot p4`.
+        extra = hook::Session {
+            folder: &place.folder,
+            change: Some(prepared.change),
+            since: u64::try_from(Local::now().timestamp())?,
+            journal: Some(&prepared.journal),
+            heartbeat: &shared.dir.logs_dir().join("command.p4-hooks"),
+        }
+        .environment();
+    }
     shared.log(&format!("command task {}: {command}", task.id));
     let began = Instant::now();
-    let (end, output) = shared.run_shell("command", &command, &spec.place, Some(&task.id))?;
+    let (end, output) =
+        shared.run_shell_with("command", &command, place, Some(&task.id), &extra)?;
     queue.update(&task.id, |t| {
         t.seconds += began.elapsed().as_secs();
         Ok(())
     })?;
     outcome.reported = true;
     outcome.succeeded = true;
+    let missed = match &perforce_task {
+        Some(_) => match deliver::after_session(shared, place, &task.id) {
+            Ok(left) => left.missed,
+            Err(error) => Some(format!(
+                "What the command changed could not be checked: {error:#}"
+            )),
+        },
+        None => None,
+    };
     if end == End::Interrupted {
         outcome.interrupted = true;
         return Ok(());
     }
-    if end.succeeded() {
+    let problem = if !end.succeeded() {
+        Some(format!(
+            "The command `{command}` failed ({}). Output:\n{output}",
+            end.describe()
+        ))
+    } else if missed.is_some() {
+        missed.clone()
+    } else {
+        protected(shared, place, Some(&task.id), baselines.as_ref())?
+    };
+    let Some(reason) = problem else {
+        let holds = match &perforce_task {
+            Some(prepared) => !submit::holds(shared.at(place), prepared.change)?.is_empty(),
+            None => false,
+        };
+        queue.update(&task.id, |t| {
+            t.changelist = perforce_task.as_ref().filter(|_| holds).map(|p| p.change);
+            Ok(())
+        })?;
         queue.finish(&task.id, Status::Reported, &output)?;
-        if shared.accept(&queue.get(&task.id)?, &spec.place)? {
-            outcome.done = 1;
-        }
-        return Ok(());
-    }
+        let now = queue.get(&task.id)?;
+        let judged = Judged {
+            task: &now,
+            place,
+            perforce_task: perforce_task.as_ref(),
+            baselines: baselines.as_ref(),
+            reviewer: spec.reviewer.as_ref(),
+        };
+        return verify_done(shared, &judged, outcome);
+    };
     // An agent takes over, and the command becomes the check of its work.
     queue.update(&task.id, |t| {
         t.kind = Kind::Work;
@@ -412,14 +574,58 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
         );
         Ok(())
     })?;
-    let reason = format!(
-        "The command `{command}` failed ({}). Output:\n{output}",
-        end.describe()
-    );
     if shared.count_failure(&task.id, &reason)? {
         outcome.blocked = 1;
     }
     Ok(())
+}
+
+/// Perforce is not ready for a session: nothing was tried, and the worker tries again later.
+fn hold_for_perforce(
+    shared: &Shared,
+    spec: &Spec,
+    outcome: &mut Outcome,
+    error: &anyhow::Error,
+) -> Result<()> {
+    if let Some(task) = spec.task.as_ref().filter(|_| spec.was_open) {
+        shared.dir.queue().update(&task.id, |t| {
+            t.status = Status::Open;
+            Ok(())
+        })?;
+    }
+    outcome.hooks_passed = false;
+    outcome.held = Some(Held {
+        title: "Perforce is not ready",
+        detail: format!("{error:#}"),
+    });
+    Ok(())
+}
+
+/// Why a session cannot be accepted because of protected files. Sends the warning.
+fn protected(
+    shared: &Shared,
+    place: &Place,
+    task: Option<&str>,
+    baselines: Option<&Baselines>,
+) -> Result<Option<String>> {
+    let Some(baselines) = baselines else {
+        return Ok(None);
+    };
+    let touched = baselines.protected_changes(shared, place, task)?;
+    if touched.is_empty() {
+        return Ok(None);
+    }
+    let why = format!(
+        "The session changed protected files: {}. Only a person changes them: restore them exactly (do not undo anything else).",
+        touched.join(", ")
+    );
+    shared.log(&why);
+    shared.notify(
+        Level::Warning,
+        "protected files were changed",
+        vec![why.clone()],
+    );
+    Ok(Some(why))
 }
 
 fn agent_session(
@@ -452,7 +658,10 @@ fn agent_session(
                     Ok(())
                 })?;
             }
-            outcome.hook_failed = Some(format!("{}\n{output}", end.describe()));
+            outcome.held = Some(Held {
+                title: "the before_session hook failed",
+                detail: format!("{}\n{output}", end.describe()),
+            });
             return Ok(());
         }
     }
@@ -468,33 +677,16 @@ fn agent_session(
     if let Some(task) = task.filter(|t| {
         shared.job.perforce != Delivery::Off && spec.phase == Phase::Work && t.kind == Kind::Work
     }) {
-        // What is open now belongs to others. Then the task gets its own changelist. A session that
-        // cannot have both must not start.
-        let prepared = perforce::opened(&place.folder, &shared.job.temp).and_then(|opened| {
-            let marker = perforce::marker(&shared.job.id, &task.id);
-            let number =
-                perforce::task_changelist(&place.folder, &shared.job.temp, &marker, &task.title)?;
-            Ok(PerforceTask {
-                number,
-                marker,
-                opened_before: opened,
-            })
-        });
-        match prepared {
+        match deliver::prepare(shared, place, task) {
             Ok(prepared) => {
                 fs::write(&p4_baseline, prepared.opened_before.join("\n") + "\n")?;
                 shared.log(&format!(
                     "task {}: its Perforce changelist is {}",
-                    task.id, prepared.number
+                    task.id, prepared.change
                 ));
                 perforce_task = Some(prepared);
             }
-            Err(error) => {
-                outcome.fatal = Some(format!(
-                    "cannot prepare Perforce: {error:#} (is the server up, and are you logged in?)"
-                ));
-                return Ok(());
-            }
+            Err(error) => return hold_for_perforce(shared, spec, outcome, &error),
         }
     }
     let guarded = shared.config.policy.guards();
@@ -514,7 +706,10 @@ fn agent_session(
             status_file: &status_file,
             note: &spec.note,
             p4_baseline: &p4_baseline,
-            p4_changelist: perforce_task.as_ref().map(|p| p.number),
+            p4_changelist: perforce_task.as_ref().map(|p| p.change),
+            p4_description: &task_id
+                .map(|id| deliver::description_file(shared, id))
+                .unwrap_or_default(),
             policy: &shared.config.policy,
         }),
     )?;
@@ -555,7 +750,7 @@ fn agent_session(
         shared,
         chosen,
         &place.folder,
-        perforce_task.as_ref().map(|p| p.number),
+        perforce_task.as_ref(),
         &file("hooks.json"),
         &file("p4-hooks"),
     )?;
@@ -635,33 +830,82 @@ fn agent_session(
         });
     }
 
-    // Before anything is accepted: did the session touch what only a person changes?
-    if let Some(baselines) = &baselines {
-        let touched = baselines.protected_changes(shared, place)?;
-        if !touched.is_empty() {
-            let why = format!(
-                "The session changed protected files: {}. Only a person changes them: restore them exactly (do not undo anything else).",
-                touched.join(", ")
-            );
-            shared.log(&why);
-            shared.notify(
-                Level::Warning,
-                "protected files were changed",
-                vec![why.clone()],
-            );
-            match task {
-                Some(task) => {
-                    outcome.reported = true;
-                    if shared.count_failure(&task.id, &why)? {
-                        outcome.blocked = 1;
-                    }
-                    return Ok(());
+    // After every session, however it ended: what it changed and did not open is noted now, so that it
+    // can never pass for the user's.
+    let mut missed = None;
+    if let (Some(_), Some(task)) = (&perforce_task, task) {
+        match deliver::after_session(shared, place, &task.id) {
+            Ok(left) => missed = left.missed,
+            Err(error) => {
+                // Without the check nothing is delivered. The next session of the task looks again.
+                if queue.get(&task.id)?.status == Status::Reported {
+                    reopen_unchecked(shared, task)?;
                 }
-                None => {
-                    outcome.fatal = Some(why);
-                    return Ok(());
+                outcome.held = Some(Held {
+                    title: "Perforce is not ready",
+                    detail: format!(
+                        "the changes of task {} could not be checked: {error:#}",
+                        task.id
+                    ),
+                });
+                return Ok(());
+            }
+        }
+    }
+
+    // Before anything is accepted: did the session touch what only a person changes?
+    if let Some(why) = protected(shared, place, task_id, baselines.as_ref())? {
+        match task {
+            Some(task) => {
+                outcome.reported = true;
+                if shared.count_failure(&task.id, &why)? {
+                    outcome.blocked = 1;
                 }
             }
+            None => outcome.fatal = Some(why),
+        }
+        return Ok(());
+    }
+
+    if let Some(task) = task {
+        let status = queue.get(&task.id)?.status;
+        // A task that needs a file of a delivery that waits, waits with it.
+        if matches!(status, Status::Active | Status::Blocked)
+            && perforce_task.is_some()
+            && let Some(first) = deliver::holder_of_refused(shared, &task.id)?
+        {
+            queue.update(&task.id, |t| {
+                t.status = Status::Open;
+                t.result.clear();
+                t.waits_for = vec![first.clone()];
+                t.handoff = missed.clone().unwrap_or_default();
+                Ok(())
+            })?;
+            shared.log(&format!(
+                "task {} waits: it needs a file of {first}, which waits to be delivered",
+                task.id
+            ));
+            outcome.reported = true;
+            outcome.deferred = true;
+            return Ok(());
+        }
+        if let Some(why) = &missed {
+            if status == Status::Reported {
+                outcome.reported = true;
+                shared.notify(
+                    Level::Warning,
+                    &format!("task {}: files changed without being opened", task.id),
+                    vec![why.clone()],
+                );
+                if shared.count_failure(&task.id, why)? {
+                    outcome.blocked = 1;
+                }
+                return Ok(());
+            }
+            queue.update(&task.id, |t| {
+                t.handoff = why.clone();
+                Ok(())
+            })?;
         }
     }
 
@@ -677,7 +921,7 @@ fn agent_session(
                         place,
                         perforce_task: perforce_task.as_ref(),
                         baselines: baselines.as_ref(),
-                        reviewer: spec.reviewer.as_ref().unwrap_or(chosen),
+                        reviewer: Some(spec.reviewer.as_ref().unwrap_or(chosen)),
                     };
                     verify_done(shared, &judged, outcome)?
                 }
@@ -685,7 +929,7 @@ fn agent_session(
                     outcome.blocked = 1;
                     shared.notify_blocked(&now);
                 }
-                Status::Open | Status::Active => {}
+                Status::Open | Status::Active | Status::Delivering => {}
             }
         }
         None => {
@@ -698,9 +942,14 @@ fn agent_session(
     }
 
     if let Some(prepared) = &perforce_task
-        && perforce::delete_if_empty(&place.folder, &shared.job.temp, prepared.number)
+        && task_id.is_some_and(|id| {
+            queue
+                .get(id)
+                .is_ok_and(|t| !matches!(t.status, Status::Delivering | Status::Done))
+        })
+        && perforce::delete_if_empty(&place.folder, &shared.job.temp, prepared.change)
     {
-        shared.log(&format!("removed the empty changelist {}", prepared.number));
+        shared.log(&format!("removed the empty changelist {}", prepared.change));
     }
     if outcome.reported || outcome.interrupted {
         return Ok(());
@@ -733,76 +982,46 @@ fn agent_session(
     Ok(())
 }
 
-/// Asks the server whether what a session reported about Perforce holds. Returns false when the task is
-/// not accepted; the failure is then recorded.
-fn check_delivery(
+/// Does what a session reported about Perforce hold? Returns false when the task is not accepted; the
+/// failure is then recorded.
+fn check_report(
     shared: &Shared,
     task: &Task,
     place: &Place,
-    prepared: &PerforceTask,
+    prepared: &Prepared,
     outcome: &mut Outcome,
 ) -> Result<bool> {
-    let (folder, scratch) = (&place.folder, &shared.job.temp);
-    let delivery = shared.job.perforce;
-    let checked = match task.changelist {
-        Some(number) => perforce::check_changelist(
-            &perforce::Delivered {
-                folder,
-                scratch,
-                delivery,
-                marker: &prepared.marker,
-                given: prepared.number,
-                opened_before: &prepared.opened_before,
-            },
-            number,
-        ),
-        // "No changes": then the task's changelist must be empty.
-        None => perforce::holds_files(folder, scratch, prepared.number).map(|holds| {
-            if holds {
-                Verdict::Wrong(format!(
-                    "The report says no changes, but changelist {} holds files.",
-                    prepared.number
-                ))
-            } else {
-                Verdict::Good
-            }
-        }),
+    let held = submit::holds(shared.at(place), prepared.change)?;
+    let others = perforce::others_files(&prepared.opened_before, prepared.change);
+    let foreign: Vec<&str> = held
+        .iter()
+        .map(|file| file.depot.as_str())
+        .filter(|file| others.contains(file))
+        .collect();
+    if !foreign.is_empty() {
+        // Another session cannot repair this, and must not try: the user decides.
+        let why = format!(
+            "Changelist {} holds files that were open before the session, so they are someone else's work: {}. Check it before anything else happens.",
+            prepared.change,
+            foreign.join(", ")
+        );
+        shared.block(&task.id, &why, "wrong files in a changelist")?;
+        outcome.blocked = 1;
+        return Ok(false);
+    }
+    let problem = match task.changelist {
+        Some(number) if number != prepared.change => Some(format!(
+            "Changelist {number} is not this task's: report changelist {}.",
+            prepared.change
+        )),
+        None if !held.is_empty() => Some(format!(
+            "The report says no changes, but changelist {} holds files.",
+            prepared.change
+        )),
+        _ => None,
     };
-    let problem = match checked {
-        Ok(Verdict::Good) => {
-            if let Some(number) = task.changelist {
-                let state = if delivery == Delivery::Submit {
-                    "submitted"
-                } else {
-                    "pending"
-                };
-                shared.log(&format!("task {}: changelist {number} is {state}", task.id));
-            }
-            return Ok(true);
-        }
-        Ok(Verdict::Foreign(files)) => {
-            // Another session cannot repair this, and must not try: the user decides.
-            let why = format!(
-                "Changelist {} holds files that were open before the session, so they are someone else's work: {}. Check it before anything else happens.",
-                task.changelist.unwrap_or(prepared.number),
-                files.join(", ")
-            );
-            shared.dir.queue().update(&task.id, |t| {
-                t.status = Status::Blocked;
-                t.result = why.clone();
-                Ok(())
-            })?;
-            shared.log(&format!("task {} blocked: {why}", task.id));
-            shared.notify(
-                Level::Error,
-                &format!("task {}: wrong files in a changelist", task.id),
-                vec![why],
-            );
-            outcome.blocked = 1;
-            return Ok(false);
-        }
-        Ok(Verdict::Wrong(why)) => why,
-        Err(error) => format!("The changelist could not be checked: {error:#}"),
+    let Some(problem) = problem else {
+        return Ok(true);
     };
     if shared.count_failure(&task.id, &problem)? {
         outcome.blocked = 1;
@@ -824,7 +1043,7 @@ impl PerforceHooks {
         shared: &Shared,
         chosen: &Chosen,
         folder: &Path,
-        change: Option<u32>,
+        task: Option<&Prepared>,
         settings: &Path,
         heartbeat: &Path,
     ) -> Result<Option<Self>> {
@@ -834,9 +1053,9 @@ impl PerforceHooks {
         remove_if_present(heartbeat)?;
         let environment = hook::Session {
             folder,
-            change,
+            change: task.map(|t| t.change),
             since: u64::try_from(Local::now().timestamp())?,
-            may_submit: shared.job.perforce == Delivery::Submit,
+            journal: task.map(|t| t.journal.as_path()),
             heartbeat,
         }
         .environment();
@@ -857,20 +1076,13 @@ impl PerforceHooks {
     }
 }
 
-/// What a Perforce task's session was given.
-struct PerforceTask {
-    number: u32,
-    marker: String,
-    opened_before: Vec<String>,
-}
-
 struct Judged<'a> {
     task: &'a Task,
     place: &'a Place,
-    perforce_task: Option<&'a PerforceTask>,
+    perforce_task: Option<&'a Prepared>,
     baselines: Option<&'a Baselines>,
     /// The reviewer when the policy names none: the agent of the review phase, else the worker's.
-    reviewer: &'a Chosen,
+    reviewer: Option<&'a Chosen>,
 }
 
 /// Checks a task that a session reported as done.
@@ -915,12 +1127,16 @@ fn verify_done(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Resul
         }
     }
     if let Some(prepared) = perforce_task
-        && !check_delivery(shared, task, place, prepared, outcome)?
+        && !check_report(shared, task, place, prepared, outcome)?
     {
         return Ok(());
     }
     if !review_and_deliver(shared, judged, outcome)? {
         return Ok(());
+    }
+    if perforce_task.is_some() {
+        let result = deliver::deliver(shared, place, task)?;
+        return shared.settle(task, place, result, outcome);
     }
     if shared.accept(task, place)? {
         outcome.done = 1;
@@ -928,15 +1144,27 @@ fn verify_done(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Resul
     Ok(())
 }
 
-/// What the task changed since its first session, and what all sessions changed since this one began.
-struct Baselines {
-    task: guard::Snapshot,
-    task_file: PathBuf,
-    session: guard::Snapshot,
+/// What the safeguards judge. In a Perforce job that is the task's changelist; elsewhere git tells which
+/// files changed since the task's first session, and since this one began.
+enum Baselines {
+    Git {
+        task: guard::Snapshot,
+        task_file: PathBuf,
+        session: guard::Snapshot,
+    },
+    /// What was not open before the session. Only the review needs it: it has no changelist.
+    Perforce(Option<crate::perforce::check::Changes>),
 }
 
 impl Baselines {
     fn take(shared: &Shared, place: &Place, task: Option<&str>) -> Result<Self> {
+        if shared.job.perforce != Delivery::Off {
+            let before = match task {
+                Some(_) => None,
+                None => Some(deliver::unopened(shared, place)?),
+            };
+            return Ok(Self::Perforce(before));
+        }
         let session = {
             let _guard = shared.git.lock();
             guard::snapshot(&place.folder)?
@@ -953,60 +1181,100 @@ impl Baselines {
                 session.clone()
             }
         };
-        Ok(Self {
+        Ok(Self::Git {
             task: first,
             task_file,
             session,
         })
     }
 
-    fn changes(&self, shared: &Shared, place: &Place) -> Result<(guard::Snapshot, Vec<String>)> {
-        let _guard = shared.git.lock();
-        let now = guard::snapshot(&place.folder)?;
-        let files = guard::changed(&place.folder, &self.task, &now)?;
-        Ok((now, files))
+    /// The files that the task changed, from the project folder (git: from the repository root).
+    fn changes(&self, shared: &Shared, place: &Place, id: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Git { task, .. } => {
+                let _guard = shared.git.lock();
+                let now = guard::snapshot(&place.folder)?;
+                guard::changed(&place.folder, task, &now)
+            }
+            Self::Perforce(_) => Ok(deliver::changed_files(shared, place, id)?),
+        }
+    }
+
+    /// A mark of the content of the task's files: it changes when any of them does.
+    fn fingerprint(
+        &self,
+        shared: &Shared,
+        place: &Place,
+        id: &str,
+        files: &[String],
+    ) -> Result<String> {
+        match self {
+            Self::Git { .. } => guard::fingerprint(&place.folder, files),
+            Self::Perforce(_) => deliver::fingerprint(shared, place, id),
+        }
     }
 
     /// Protected files that this session changed, or that the task still holds changed.
-    fn protected_changes(&self, shared: &Shared, place: &Place) -> Result<Vec<String>> {
-        let (now, of_task) = self.changes(shared, place)?;
-        let of_session = {
-            let _guard = shared.git.lock();
-            guard::changed(&place.folder, &self.session, &now)?
-        };
+    fn protected_changes(
+        &self,
+        shared: &Shared,
+        place: &Place,
+        id: Option<&str>,
+    ) -> Result<Vec<String>> {
         let globs = &shared.config.policy.protected;
-        // A file that the session put back as the task found it is no longer a change of the task.
-        let restored: Vec<&String> = of_session
-            .iter()
-            .filter(|file| !of_task.contains(file))
-            .collect();
-        let mut touched = guard::matching(&of_task, globs);
-        touched.extend(
-            guard::matching(&of_session, globs)
-                .into_iter()
-                .filter(|file| !restored.contains(&file)),
-        );
+        if globs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut touched = match self {
+            Self::Git { task, session, .. } => {
+                let _guard = shared.git.lock();
+                let now = guard::snapshot(&place.folder)?;
+                let of_task = guard::changed(&place.folder, task, &now)?;
+                let of_session = guard::changed(&place.folder, session, &now)?;
+                // A file that the session put back as the task found it is no longer a change of the
+                // task.
+                let restored: Vec<&String> = of_session
+                    .iter()
+                    .filter(|file| !of_task.contains(file))
+                    .collect();
+                let mut touched = guard::matching(&of_task, globs);
+                touched.extend(
+                    guard::matching(&of_session, globs)
+                        .into_iter()
+                        .filter(|file| !restored.contains(&file)),
+                );
+                touched
+            }
+            Self::Perforce(before) => {
+                let files = match (id, before) {
+                    (Some(id), _) => deliver::touched_files(shared, place, id)?,
+                    (None, Some(before)) => deliver::newly_unopened(shared, place, before)?,
+                    (None, None) => Vec::new(),
+                };
+                guard::matching(&files, globs)
+            }
+        };
         touched.sort();
         touched.dedup();
         Ok(touched)
     }
 }
 
-/// The review gate and the delivery step. Returns false when the task is not accepted; the failure is
-/// then recorded.
+/// The review gate and the `deliver` hook of the policy. Returns false when the task is not accepted; the
+/// failure is then recorded.
 fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Result<bool> {
     let (task, place) = (judged.task, judged.place);
     let Some(baselines) = judged.baselines else {
         return Ok(true);
     };
-    let (_, changed) = baselines.changes(shared, place)?;
+    let changed = baselines.changes(shared, place, &task.id)?;
     let reviewed = match &shared.config.policy.review {
         Some(gate) => guard::matching(&changed, &gate.paths),
         None => Vec::new(),
     };
-    let before = guard::fingerprint(&place.folder, &changed)?;
+    let before = baselines.fingerprint(shared, place, &task.id, &changed)?;
     if !reviewed.is_empty()
-        && let Err(why) = review(shared, judged, &baselines.task.head, &changed, &reviewed)?
+        && let Err(why) = review(shared, judged, baselines, &changed, &reviewed)?
     {
         if shared.stop_requested() {
             reopen_unchecked(shared, task)?;
@@ -1016,7 +1284,7 @@ fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -
         }
         return Ok(false);
     }
-    if guard::fingerprint(&place.folder, &changed)? != before {
+    if baselines.fingerprint(shared, place, &task.id, &changed)? != before {
         if shared.count_failure(&task.id, "Files changed while they were reviewed.")? {
             outcome.blocked = 1;
         }
@@ -1025,6 +1293,17 @@ fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -
     if let Some(deliver) = &shared.config.policy.hooks.deliver
         && !changed.is_empty()
     {
+        let (base, excluded) = match baselines {
+            Baselines::Git { task, .. } => (
+                task.head.clone(),
+                task.dirty
+                    .keys()
+                    .filter(|file| !changed.contains(file))
+                    .cloned()
+                    .collect(),
+            ),
+            Baselines::Perforce(_) => (String::new(), Vec::new()),
+        };
         // The list and the report go in files: their text never becomes part of a command line.
         let data = shared.job.temp.join(format!("deliver-{}", task.id));
         store::write_json(
@@ -1034,11 +1313,9 @@ fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -
                 "task": task.id,
                 "title": task.title,
                 "result": task.result,
-                "base": baselines.task.head,
+                "base": base,
                 "files": changed,
-                "excluded": baselines.task.dirty.keys()
-                    .filter(|file| !changed.contains(file))
-                    .collect::<Vec<_>>(),
+                "excluded": excluded,
             }),
         )?;
         let (end, output) = shared.run_shell("deliver", deliver, place, Some(&task.id))?;
@@ -1058,7 +1335,9 @@ fn review_and_deliver(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -
             return Ok(false);
         }
     }
-    let _ = fs::remove_file(&baselines.task_file);
+    if let Baselines::Git { task_file, .. } = baselines {
+        let _ = fs::remove_file(task_file);
+    }
     Ok(true)
 }
 
@@ -1074,7 +1353,7 @@ fn reopen_unchecked(shared: &Shared, task: &Task) -> Result<()> {
 fn review(
     shared: &Shared,
     judged: &Judged,
-    base: &str,
+    baselines: &Baselines,
     changed: &[String],
     reviewed: &[String],
 ) -> Result<std::result::Result<(), String>> {
@@ -1085,7 +1364,9 @@ fn review(
         .review
         .clone()
         .context("there is a review gate")?;
-    let chosen = judged.reviewer;
+    let Some(chosen) = judged.reviewer else {
+        return Ok(Err("No agent can review the change now.".into()));
+    };
     let logs = shared.dir.logs_dir();
     let file = |extension: &str| {
         logs.join(format!(
@@ -1094,13 +1375,14 @@ fn review(
         ))
     };
     let diff_file = file("diff");
-    {
-        let _guard = shared.git.lock();
-        fs::write(
-            &diff_file,
-            guard::diff(&place.folder, base, changed, &shared.job.temp)?,
-        )?;
-    }
+    let difference = match baselines {
+        Baselines::Git { task, .. } => {
+            let _guard = shared.git.lock();
+            guard::diff(&place.folder, &task.head, changed, &shared.job.temp)?
+        }
+        Baselines::Perforce(_) => deliver::difference(shared, place, &task.id)?,
+    };
+    fs::write(&diff_file, difference)?;
     let verdict = file("verdict");
     remove_if_present(&verdict)?;
     let mut text = include_str!("../../templates/gate-review.md")

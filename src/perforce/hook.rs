@@ -15,8 +15,8 @@ use std::time::{Duration, UNIX_EPOCH};
 const FOLDER: &str = "AUTOPILOT_P4_FOLDER";
 const CHANGE: &str = "AUTOPILOT_P4_CHANGE";
 const SINCE: &str = "AUTOPILOT_P4_SINCE";
-const SUBMIT: &str = "AUTOPILOT_P4_SUBMIT";
 const HEARTBEAT: &str = "AUTOPILOT_P4_HEARTBEAT";
+const JOURNAL: &str = "AUTOPILOT_P4_JOURNAL";
 
 /// Far above the time that the p4 commands of one call may take together.
 const TIMEOUT_SECONDS: u64 = 600;
@@ -29,8 +29,8 @@ pub struct Session<'a> {
     pub change: Option<u32>,
     /// The start, in seconds since 1970.
     pub since: u64,
-    /// The agent submits its changelist itself.
-    pub may_submit: bool,
+    /// The task's journal. `None` for a session without a changelist.
+    pub journal: Option<&'a Path>,
     /// A file that the first hook writes, which shows that the hooks are in use.
     pub heartbeat: &'a Path,
 }
@@ -47,7 +47,12 @@ impl Session<'_> {
                     .into(),
             ),
             (SINCE, self.since.to_string().into()),
-            (SUBMIT, if self.may_submit { "1" } else { "0" }.into()),
+            (
+                JOURNAL,
+                self.journal
+                    .map(|p| p.as_os_str().to_os_string())
+                    .unwrap_or_default(),
+            ),
             (HEARTBEAT, self.heartbeat.as_os_str().to_os_string()),
         ]
         .into_iter()
@@ -75,7 +80,15 @@ pub fn current() -> Result<Workspace> {
             number => Some(number.parse().context("the changelist number is broken")?),
         },
         since: UNIX_EPOCH + Duration::from_secs(since),
+        journal: journal_file(),
     })
+}
+
+/// The journal of the session's task.
+pub fn journal_file() -> Option<PathBuf> {
+    std::env::var_os(JOURNAL)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// The settings file of a session: which hooks run, and when.
@@ -122,9 +135,8 @@ pub fn answer(input: &str) -> Result<Reply> {
             return Ok(Reply::Allow);
         }
         let workspace = current()?;
-        let may_submit = std::env::var(SUBMIT).is_ok_and(|value| value == "1");
         let line = text(&call["tool_input"]["command"]);
-        return Ok(match forbidden(&line, workspace.change, may_submit) {
+        return Ok(match forbidden(&line, workspace.change) {
             Some(why) => Reply::Deny(why),
             None => Reply::Allow,
         });
@@ -203,7 +215,7 @@ const P4_VALUE_OPTIONS: [&str; 14] = [
 
 /// Why a shell line must not run: it would lose work, put files in the default changelist, or deliver
 /// what only the worker may.
-pub fn forbidden(line: &str, change: Option<u32>, may_submit: bool) -> Option<String> {
+pub fn forbidden(line: &str, change: Option<u32>) -> Option<String> {
     commands(line).iter().find_map(|words| {
         let at = words
             .iter()
@@ -227,16 +239,11 @@ pub fn forbidden(line: &str, change: Option<u32>, may_submit: bool) -> Option<St
             };
         }
         let command = rest.get(index)?.to_ascii_lowercase();
-        forbidden_p4(&command, &rest[index + 1..], change, may_submit)
+        forbidden_p4(&command, &rest[index + 1..], change)
     })
 }
 
-fn forbidden_p4(
-    command: &str,
-    arguments: &[String],
-    change: Option<u32>,
-    may_submit: bool,
-) -> Option<String> {
+fn forbidden_p4(command: &str, arguments: &[String], change: Option<u32>) -> Option<String> {
     let has = |flag: &str| arguments.iter().any(|a| a == flag);
     let own = change.map(|number| number.to_string());
     let in_own = own.is_some()
@@ -295,13 +302,7 @@ fn forbidden_p4(
                 refuse("it could throw away work that is not this task's.")
             }
         }
-        "submit" => {
-            if may_submit && in_own {
-                None
-            } else {
-                refuse("this session may not submit that.")
-            }
-        }
+        "submit" => refuse("the worker delivers after it has checked the task."),
         "shelve" | "unshelve" if !in_own => refuse("only the task's changelist may be shelved."),
         _ => None,
     }
@@ -328,12 +329,13 @@ mod tests {
             "p4 reopen -c default a.cpp",
             "p4 revert //...",
             "p4 submit -d msg",
+            "p4 submit -c 12",
             "\"C:/Program Files/Perforce/p4.exe\" sync",
             "echo ok; p4 sync",
             "cbt submit --no-submit",
             "W:/Cherry/Build/Tools/cbt.exe --repo W:/Cherry submit",
         ] {
-            assert!(forbidden(line, Some(12), true).is_some(), "{line}");
+            assert!(forbidden(line, Some(12)).is_some(), "{line}");
         }
     }
 
@@ -351,18 +353,16 @@ mod tests {
             "p4 reconcile -c 12 a.cpp",
             "p4 revert -k -c 12 a.cpp",
             "p4 resolve -am a.cpp",
-            "p4 submit -c 12",
             "p4 --field \"Description=autopilot j T1: x; y\" change -o 12 | p4 change -i",
             "autopilot p4 delete a.cpp",
             "cbt build CherryEditor",
             "echo \"p4 sync\"",
             "git status",
         ] {
-            assert_eq!(forbidden(line, Some(12), true), None, "{line}");
+            assert_eq!(forbidden(line, Some(12)), None, "{line}");
         }
-        // A job that leaves its changelists pending never submits, and a session without one opens nothing.
-        assert!(forbidden("p4 submit -c 12", Some(12), false).is_some());
-        assert!(forbidden("p4 edit -c 12 a.cpp", None, false).is_some());
+        // A session without a changelist opens nothing.
+        assert!(forbidden("p4 edit -c 12 a.cpp", None).is_some());
     }
 
     #[test]

@@ -272,7 +272,7 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         Delivery::Submit => say!(
             "{}",
             ui::warn(
-                "Perforce: the sessions SUBMIT each verified task to the server (use --perforce changelist to review first)."
+                "Perforce: autopilot SUBMITS each verified task to the server (use --perforce changelist to review first)."
             )
         ),
     }

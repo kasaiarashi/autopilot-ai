@@ -33,7 +33,7 @@ Look at the project far enough to write precise tasks: its instruction files, la
 
 **Project safeguards:** read `.autopilot/config.toml`. A `[policy]` there already gives every job its rules, protected files, review and delivery, so do not repeat or work around them in the plan. If `autopilot` says the policy needs trust, show it to the user and ask them to run `autopilot trust` themselves. Never run it for them.
 
-**Perforce:** check whether the project is in a Perforce workspace (`p4 info`, a `.p4config` file, read-only files). Perforce jobs work in place. Ask the user whether sessions should `submit` each verified task (the default there) or only fill a `changelist` and leave it pending, and set `"perforce"` in the plan to their choice (`"off"` to keep Perforce out of it). Put the project's rules for changelist descriptions into `rules`. Give every task that changes files a `verify` command where one can exist: it is what stands between a session and a bad submit. Do not use lanes or `--worktree` for a Perforce job.
+**Perforce:** check whether the project is in a Perforce workspace (`p4 info`, a `.p4config` file, read-only files). Perforce jobs work in place. Ask the user whether autopilot should `submit` each verified task (the default there) or only fill a `changelist` and leave it pending, and set `"perforce"` in the plan to their choice (`"off"` to keep Perforce out of it). Sessions never submit: they open their files in the task's changelist, and autopilot delivers it. Put the project's rules for changelist descriptions into `rules`. Give every task that changes files a `verify` command where one can exist: it is what stands between a session and a bad submit. Where a step must happen before each submit, such as a version bump, it belongs in `[policy.perforce.before_submit]`. In a large workspace, ask whether to set `perforce_scopes`: autopilot previews them before and after every session to find changes that nobody opened. Do not use lanes or `--worktree` for a Perforce job.
 
 Then ask the user about what you cannot find out yourself and what would change the work: the scope, what "done" means, anything that must not change, whether sessions may commit. Ask everything now. Nobody can answer questions once the worker runs.
 
@@ -74,7 +74,7 @@ Show the user the goal, the acceptance, the numbered tasks with their verify com
 - The worker runs agents **unattended with all tool permissions approved automatically**. They can run any command on this computer with the user's rights.
 - They edit the project folder **in place** (unless the job uses `--worktree`, which gives it a separate git worktree and branch and leaves uncommitted changes behind).
 - The sessions use the user's agent subscription or API credit.
-- For a Perforce job with `submit`: the agents **submit to the Perforce server on their own**, with the user's login, and a submit reaches everyone and cannot be taken back.
+- For a Perforce job with `submit`: **autopilot submits to the Perforce server on its own**, with the user's login, and a submit reaches everyone and cannot be taken back.
 
 **Wait for a clear yes.** Do not start without it. Change the plan if the user asks, and ask again.
 

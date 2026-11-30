@@ -12,7 +12,9 @@ use crate::git;
 use crate::notify::{Level, Note, Notifier};
 use crate::perforce::submit::At;
 use crate::perforce::{self, hook, submit};
-use crate::store::{self, Config, Delivery, Home, Job, JobDir, Kind, Status, Task};
+use crate::store::{
+    self, Config, Delivery, Home, Job, JobDir, Kind, PhaseRules, Rule, RuleFile, Status, Task,
+};
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, TimeZone};
 use std::ffi::OsString;
@@ -329,6 +331,50 @@ impl Shared {
             );
         }
         Ok(())
+    }
+
+    /// How long a session of a phase may take.
+    pub fn minutes(&self, phase: Phase) -> u64 {
+        let roles = &self.job.roles;
+        let role = match phase {
+            Phase::Plan => &roles.plan,
+            Phase::Work => &roles.work,
+            Phase::Review => &roles.review,
+        };
+        role.session_minutes
+            .or(roles.default.session_minutes)
+            .unwrap_or(self.job.limits.session_minutes)
+    }
+
+    /// The rules of a session: those of every phase, then those of its own, from the policy and the job.
+    /// Rule files are read now.
+    pub fn rules(&self, phase: Phase) -> Result<prompt::Rules> {
+        let policy = &self.config.policy;
+        let of = |phases: &'_ PhaseRules| match phase {
+            Phase::Plan => phases.plan.clone(),
+            Phase::Work => phases.work.clone(),
+            Phase::Review => phases.review.clone(),
+        };
+        let all = policy
+            .rules
+            .iter()
+            .cloned()
+            .chain(of(&policy.phase_rules))
+            .chain(self.job.rules.iter().cloned())
+            .chain(of(&self.job.phase_rules));
+        let mut rules = prompt::Rules::default();
+        for rule in all {
+            match rule {
+                Rule::Text(text) => rules.lines.push(text),
+                Rule::File(RuleFile { file }) => {
+                    let path = self.job.project().join(&file);
+                    let content = fs::read_to_string(&path)
+                        .with_context(|| format!("cannot read the rule file {}", path.display()))?;
+                    rules.files.push((file, content));
+                }
+            }
+        }
+        Ok(rules)
     }
 
     /// Records a failed attempt. Returns true when the task has no attempts left and is now blocked.
@@ -665,6 +711,23 @@ fn agent_session(
             return Ok(());
         }
     }
+    // A session without its rules must not run.
+    let rules = match shared.rules(spec.phase) {
+        Ok(rules) => rules,
+        Err(error) => {
+            if let Some(task) = task.filter(|_| spec.was_open) {
+                queue.update(&task.id, |t| {
+                    t.status = Status::Open;
+                    Ok(())
+                })?;
+            }
+            outcome.held = Some(Held {
+                title: "a rule file is missing",
+                detail: format!("{error:#}"),
+            });
+            return Ok(());
+        }
+    };
     outcome.hooks_passed = true;
 
     let logs = shared.dir.logs_dir();
@@ -711,6 +774,8 @@ fn agent_session(
                 .map(|id| deliver::description_file(shared, id))
                 .unwrap_or_default(),
             policy: &shared.config.policy,
+            rules: &rules,
+            minutes: shared.minutes(spec.phase),
         }),
     )?;
     if spec.phase == Phase::Review {
@@ -781,7 +846,7 @@ fn agent_session(
     });
 
     let began = Instant::now();
-    let time_limit = Duration::from_secs(shared.job.limits.session_minutes.saturating_mul(60));
+    let time_limit = Duration::from_secs(shared.minutes(spec.phase).saturating_mul(60));
     let end = running.wait(time_limit, shared.poll(), || shared.stop_requested())?;
     // The process tree is gone, so the pipe closes. A helper that escaped it must not hang the worker.
     if reading.recv_timeout(READER_TIMEOUT) == Err(RecvTimeoutError::Timeout) {
@@ -1403,6 +1468,17 @@ fn review(
         text.push_str("\n## What this project's reviewer checks\n");
         text.push_str(&extra);
     }
+    // The gate's reviewer follows the rules of reviews too.
+    let rules = shared.rules(Phase::Review)?;
+    if !rules.lines.is_empty() || !rules.files.is_empty() {
+        text.push_str("\n## Rules for reviews\n");
+        for rule in &rules.lines {
+            text.push_str(&format!("- {rule}\n"));
+        }
+        for (name, content) in &rules.files {
+            text.push_str(&format!("\n### From {name}\n{}\n", content.trim()));
+        }
+    }
     let prompt_file = file("md");
     fs::write(&prompt_file, text)?;
     shared.log(&format!(
@@ -1460,7 +1536,7 @@ fn review(
         Transcript::consume(&sink, source);
         let _ = finished.send(());
     });
-    let limit = Duration::from_secs(shared.job.limits.session_minutes.saturating_mul(60));
+    let limit = Duration::from_secs(shared.minutes(Phase::Review).saturating_mul(60));
     let end = running.wait(limit, shared.poll(), || shared.stop_requested())?;
     let _ = reading.recv_timeout(READER_TIMEOUT);
     let Some(answer) = read_optional(&verdict)? else {

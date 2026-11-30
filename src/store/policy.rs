@@ -1,7 +1,7 @@
 //! The safeguards of a project (`[policy]` in a config file). They can run commands and change the
 //! environment of every process, so a project's policy counts only after the user trusted it.
 
-use super::{Home, Project, lock, normalized, read_json, write_json};
+use super::{Home, PhaseRules, Project, Rule, lock, normalized, read_json, write_json};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     /// Rules that every session of every job gets.
-    pub rules: Vec<String>,
+    pub rules: Vec<Rule>,
+    /// Rules for the sessions of one phase.
+    pub phase_rules: PhaseRules,
     /// Files that sessions must not change. `*` stays within a folder, `**` crosses folders.
     pub protected: Vec<String>,
     /// Environment variables that no session or command gets. A name may end in `*`.

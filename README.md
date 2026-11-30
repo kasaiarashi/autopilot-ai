@@ -244,7 +244,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot watch [--task T2]` / `logs [-f]` | The agents' output / the worker log. |
 | `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
 | `autopilot stop [--all]` | End the worker and its sessions now. |
-| `autopilot task order "also update the docs"` | Add work that runs next. |
+| `autopilot task order "also update the docs"` | Add work that runs next; the newest order first. `--id`, `--acceptance`, `--plan`. |
 | `autopilot p4 edit` / `add` / `delete` / `move` | For sessions of a Perforce job: open files in the task's changelist. |
 | `autopilot task list` / `add` / `set` / `reopen <id>` | Manage the queue. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
@@ -262,6 +262,12 @@ Beyond the title, goal, acceptance and tasks, a plan can set:
 - Per task: `agent`, `model`, `lane`, `depends_on` (earlier task ids), `verify`, and `kind`: `work` (default), `plan` (investigate and write tasks) or `command` (a shell command the worker runs without an agent).
 - `fallback` and `on_limit` (`reassign` or `wait`).
 - `worktree`, `keep_worktree`, `temp_dir`, `perforce`.
+- `phase_rules`: more rules for `plan`, `work` or `review` sessions. A rule, here or in `rules`, is a sentence or `{ "file": "docs/rules/work.md" }`. A rule file is read for each session, from the project folder, so a change counts without a new job; while a file is missing, no session starts. `[policy]` takes `rules` and `[policy.phase_rules]` in the same form (`autopilot trust` covers the names of rule files, not what is in them: protect them).
+- `roles.<phase>.session_minutes`: how long a session of a phase may take, over `limits.session_minutes`.
+- `id`: the id of the job (`job create --id`). A taken id is refused. Task ids of the plan and of `task add --id` are kept and must be unique.
+- `standing`: the job waits for new tasks when its queue is empty, and never completes. Waiting starts no session; `task add` and `task order` wake it within seconds. With `"standing": { "review": true }` it reviews the goal each time the queue runs empty after finished work. A blocked task does not end it. `max_no_progress` still does.
+- `state_dir`: where jobs, notes and logs are, instead of `.autopilot` (also `job create --state-dir`, or the `state-dir` setting). Temporary files go below it too, unless `temp_dir` says otherwise. A job then writes nothing in `.autopilot`. Your autopilot home still keeps the list of jobs, locks, limits and trust.
+- `limits.max_sessions` and `max_hours` can be `"unlimited"`. They count from one start of the worker.
 - `rules`: instructions for every session. By default sessions do not commit or push (outside Perforce and job worktrees), and do not discard changes they did not make. These are instructions to the agent, not a sandbox.
 - `verify`: a command that must pass before the job is complete.
 - `limits`: `max_sessions`, `max_hours`, `session_minutes`, `max_attempts`, `max_review_rounds`, `max_no_progress`, `verify_minutes`, `max_parallel`.

@@ -27,6 +27,8 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 
 # Where the agents keep temporary files. Default: .autopilot/temp
 # temp_dir = ".autopilot/temp"
+# Where jobs, notes and logs are, instead of .autopilot. With it, a job writes nothing in .autopilot.
+# state_dir = "Build/autopilot"
 # Where git worktrees are made. Default: your autopilot home.
 # worktree_dir = "../worktrees"
 
@@ -122,6 +124,19 @@ impl Project {
     pub fn resolve(&self, path: &Path) -> PathBuf {
         let joined = self.folder.join(path);
         std::path::absolute(&joined).unwrap_or(joined)
+    }
+
+    /// Makes a state folder that takes the place of `.autopilot` for jobs, notes and logs.
+    pub fn ensure_state(state: &Path) -> Result<()> {
+        fs::create_dir_all(state.join("jobs"))
+            .with_context(|| format!("cannot create {}", state.display()))?;
+        for (name, content) in [(".gitignore", GITIGNORE), (".p4ignore", "*\n")] {
+            let file = state.join(name);
+            if !file.exists() {
+                write_atomic(&file, content)?;
+            }
+        }
+        Ok(())
     }
 
     /// Creates the folder with its settings file. Files that exist are not changed.

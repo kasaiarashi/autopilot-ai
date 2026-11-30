@@ -35,7 +35,13 @@ pub struct Job {
     pub fallback: Vec<Role>,
     /// Extra rules for every session.
     #[serde(default)]
-    pub rules: Vec<String>,
+    pub rules: Vec<Rule>,
+    /// Extra rules for the sessions of one phase.
+    #[serde(default)]
+    pub phase_rules: PhaseRules,
+    /// Set for a job that waits for new tasks when its queue is empty, and never completes.
+    #[serde(default)]
+    pub standing: Option<Standing>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -53,6 +59,38 @@ impl Job {
             &self.project
         }
     }
+}
+
+/// A rule of the sessions: a sentence, or a file of the project that is read for every session, so that
+/// a change to it counts without a new job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Rule {
+    Text(String),
+    File(RuleFile),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleFile {
+    /// From the project folder.
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhaseRules {
+    pub plan: Vec<Rule>,
+    pub work: Vec<Rule>,
+    pub review: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Standing {
+    /// Review the goal each time the queue runs empty after finished work. The job goes on whatever the
+    /// review says.
+    pub review: bool,
 }
 
 /// The job's own git worktree. The worker commits there after each task.
@@ -100,6 +138,9 @@ pub struct Role {
     pub agent: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// How long a session of this phase may take, over `limits.session_minutes`.
+    #[serde(default)]
+    pub session_minutes: Option<u64>,
 }
 
 /// The agent and model of each kind of session. A missing value comes from `default`.
@@ -115,8 +156,11 @@ pub struct Roles {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    /// Sessions of one start of the worker. "unlimited" for no limit.
+    #[serde(with = "unlimited_sessions")]
     pub max_sessions: u32,
-    /// Hours of worker run time, summed over restarts. Waiting for a usage limit counts.
+    /// Hours of one start of the worker. Waiting counts. "unlimited" for no limit.
+    #[serde(with = "unlimited_hours")]
     pub max_hours: f64,
     pub session_minutes: u64,
     /// Sessions that may fail on one task before it is blocked.
@@ -141,6 +185,57 @@ impl Default for Limits {
             verify_minutes: 30,
             max_parallel: 4,
         }
+    }
+}
+
+const UNLIMITED: &str = "unlimited";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NumberOrWord<T> {
+    Number(T),
+    Word(String),
+}
+
+fn unlimited<'de, T, D>(deserializer: D, without: T) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    match NumberOrWord::<T>::deserialize(deserializer)? {
+        NumberOrWord::Number(number) => Ok(number),
+        NumberOrWord::Word(word) if word == UNLIMITED => Ok(without),
+        NumberOrWord::Word(word) => Err(serde::de::Error::custom(format!(
+            "give a number or \"{UNLIMITED}\", not \"{word}\""
+        ))),
+    }
+}
+
+mod unlimited_sessions {
+    pub fn serialize<S: serde::Serializer>(value: &u32, serializer: S) -> Result<S::Ok, S::Error> {
+        if *value == u32::MAX {
+            serializer.serialize_str(super::UNLIMITED)
+        } else {
+            serializer.serialize_u32(*value)
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        super::unlimited(d, u32::MAX)
+    }
+}
+
+mod unlimited_hours {
+    pub fn serialize<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_infinite() {
+            serializer.serialize_str(super::UNLIMITED)
+        } else {
+            serializer.serialize_f64(*value)
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        super::unlimited(d, f64::INFINITY)
     }
 }
 

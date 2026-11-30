@@ -6,7 +6,7 @@
   "agent": "claude",
   "model": "sonnet",
   "roles": {
-    "plan": { "agent": "claude", "model": "opus" },
+    "plan": { "agent": "claude", "model": "opus", "session_minutes": 90 },
     "review": { "agent": "agy" }
   },
   "fallback": [{ "agent": "agy" }, { "agent": "cursor" }],
@@ -15,7 +15,15 @@
   "keep_worktree": false,
   "temp_dir": null,
   "perforce": null,
+  "id": null,
+  "standing": null,
+  "state_dir": null,
   "rules": ["Use the project's commit message style."],
+  "phase_rules": {
+    "plan": [],
+    "work": [{ "file": "docs/rules/work.md" }],
+    "review": ["Reject a change without a test."]
+  },
   "limits": {
     "max_sessions": 50,
     "max_hours": 24,

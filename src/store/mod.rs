@@ -11,8 +11,8 @@ mod queue;
 
 pub use config::{CleanupConfig, Config, NotifyConfig, WorkerTiming};
 pub use job::{
-    Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, Role, Roles,
-    RunningSession, Worktree,
+    Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,
+    Rule, RuleFile, RunningSession, Standing, Worktree,
 };
 pub use limits::{AgentLimit, SharedLimits};
 pub use policy::{
@@ -86,7 +86,7 @@ impl Home {
 
     /// Makes the folder of a new job in the project and records it. The first free id of `base`,
     /// `base-2`, … is used.
-    pub fn new_job(&self, project: &Project, base: &str) -> Result<JobDir> {
+    pub fn new_job(&self, jobs: &Path, base: &str, exact: bool) -> Result<JobDir> {
         self.change_registry(|registry| {
             for number in 1.. {
                 let id = if number == 1 {
@@ -94,11 +94,15 @@ impl Home {
                 } else {
                     format!("{base}-{number}")
                 };
+                // An id that the caller chose is taken as it is, or not at all.
+                if exact && number > 1 {
+                    bail!("job '{base}' exists already");
+                }
                 if registry.contains_key(&id) {
                     continue;
                 }
-                let root = project.jobs_dir().join(&id);
-                fs::create_dir_all(project.jobs_dir())?;
+                let root = jobs.join(&id);
+                fs::create_dir_all(jobs)?;
                 match fs::create_dir(&root) {
                     Ok(()) => {
                         registry.insert(id.clone(), root.clone());
@@ -127,8 +131,15 @@ impl Home {
             .registry()?
             .into_iter()
             .filter(|(_, root)| {
-                let project = root.ancestors().nth(3);
-                !root.exists() && project.is_some_and(Path::is_dir)
+                // `<project>/.autopilot/jobs/<job>`, or `<state folder>/jobs/<job>`.
+                let state = root.ancestors().nth(2);
+                let usual = state.is_some_and(|s| s.ends_with(DATA_FOLDER));
+                let around = if usual {
+                    root.ancestors().nth(3)
+                } else {
+                    state
+                };
+                !root.exists() && around.is_some_and(Path::is_dir)
             })
             .map(|(id, _)| id)
             .collect();

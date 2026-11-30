@@ -183,7 +183,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, perforce, temp-dir, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
+    /// fallback-agents, perforce, temp-dir, state-dir, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -246,10 +246,19 @@ enum TaskCommand {
     List(TaskJob),
     /// Add a task at the end of the queue
     Add(AddArgs),
-    /// Add an order that runs before the other open tasks
+    /// Add an order that runs before the other open tasks. The newest order runs first
     Order {
         /// What you want done
         text: String,
+        /// The id of the task. Default: the next free T number
+        #[arg(long)]
+        id: Option<String>,
+        /// How to tell that it is done
+        #[arg(long, default_value = "")]
+        acceptance: String,
+        /// Add a planning task
+        #[arg(long)]
+        plan: bool,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -307,6 +316,9 @@ struct TaskJob {
 
 #[derive(Args)]
 struct AddArgs {
+    /// The id of the task. Default: the next free T number
+    #[arg(long)]
+    id: Option<String>,
     #[arg(long)]
     title: String,
     #[arg(long, default_value = "")]
@@ -849,13 +861,20 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
     };
     match command {
         TaskCommand::List(job) => {
-            for task in open(job)?.1.tasks()? {
+            let tasks = open(job)?.1.tasks()?;
+            // Ids are never cut: they are what the other commands take.
+            let width = tasks
+                .iter()
+                .map(|t| t.id.chars().count())
+                .max()
+                .unwrap_or(0);
+            for task in tasks {
                 let (icon, style) = ui::task_style(task.status);
                 let status = format!("{:?}", task.status).to_lowercase();
                 say!(
                     "{} {} {} {}",
                     paint(style, icon),
-                    paint(BOLD, ui::column(&task.id, 6)),
+                    paint(BOLD, ui::column(&task.id, width.max(6))),
                     paint(style, ui::column(&status, 8)),
                     task.title
                 );
@@ -880,6 +899,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 agents::find(&job_config(home, &dir.load_job()?)?, agent)?;
             }
             let task = queue.add(NewTask {
+                id: args.id,
                 title: args.title,
                 kind,
                 details: args.details,
@@ -894,7 +914,13 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             })?;
             say!("{}", ui::ok(format!("Added task {}.", task.id)));
         }
-        TaskCommand::Order { text, job } => {
+        TaskCommand::Order {
+            text,
+            id,
+            acceptance,
+            plan,
+            job,
+        } => {
             refuse_inside_session("give orders")?;
             let title: String = text
                 .lines()
@@ -904,8 +930,11 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 .take(100)
                 .collect();
             let task = open(job)?.1.add(NewTask {
+                id,
                 title,
                 details: text,
+                acceptance,
+                kind: if plan { Kind::Plan } else { Kind::Work },
                 priority: true,
                 ..Default::default()
             })?;
@@ -1193,6 +1222,7 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
         }
         "ntfy-token" => config.notify.ntfy_token = value,
         "temp-dir" => config.temp_dir = value,
+        "state-dir" => config.state_dir = value,
         "perforce" => {
             config.perforce = match value.as_deref() {
                 None => None,

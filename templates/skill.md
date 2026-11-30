@@ -52,6 +52,7 @@ Write a JSON file in a temporary folder, not in the project. `autopilot schema` 
 }
 ```
 
+- `agent` is the CLI that runs the job. Name the one you are running in now: `claude`, `agy`, `cursor`, `codex` or `copilot`. This file was installed for `{{agent}}`, but other CLIs can read it too. Use another agent only when the user asks.
 - Every session starts with no memory of this conversation. Put into the goal, rules and task details all that you learned and that the user told you.
 - One task is one session of real work. Order tasks so that each builds on the ones before it.
 - `verify` is optional and runs in the project folder with the platform shell (`cmd` on Windows, `sh` elsewhere). Run it once yourself to check that it works on this machine and that it fails before the work is done. Leave it out when no command can check the task. A top-level `verify` checks the whole job.

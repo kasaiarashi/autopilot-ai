@@ -36,11 +36,11 @@ You need at least one supported agent CLI, installed and signed in.
 
 | Name | CLI | Run the skill with | State |
 |---|---|---|---|
-| `claude` | Claude Code | `/autopilot` | Worker run for real on Windows |
-| `agy` | Antigravity CLI | `/autopilot` | Written for 1.5.x |
+| `claude` | Claude Code | `/autopilot` | Worker and skill run for real on Windows |
+| `agy` | Antigravity CLI | `/autopilot` | Worker and skill run for real on Windows |
+| `cursor` | Cursor CLI | `/autopilot` | Worker and skill run for real on Windows |
 | `codex` | OpenAI Codex CLI | `$autopilot` | Experimental: from documentation, never run |
 | `copilot` | GitHub Copilot CLI | `/autopilot` | Experimental: from documentation, never run |
-| `cursor` | Cursor CLI | `/autopilot` | Experimental: from documentation, never run |
 
 Install or remove the skill yourself with `autopilot integrate [names] [--uninstall]`.
 

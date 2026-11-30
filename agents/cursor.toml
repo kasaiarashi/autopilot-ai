@@ -1,7 +1,7 @@
-# Experimental: written from the Cursor CLI documentation.
 name = "cursor"
 display = "Cursor CLI"
 commands = ["cursor-agent", "agent"]
 args = ["-p", "{prompt}", "--yolo", "--trust"]
 model_args = ["--model", "{model}"]
+tested = true
 skill_dir = ".cursor/skills"

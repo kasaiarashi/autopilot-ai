@@ -428,8 +428,16 @@ impl Worker {
             match task.status {
                 Status::Done => {
                     if let Some(verify) = task.verify.clone() {
-                        if interrupted {
-                            // Not checked: the task opens again, so that it is never counted as done unverified.
+                        // A check that a stop prevented or cut off says nothing about the work: the task opens
+                        // again without a failed attempt, and is never counted as done unverified.
+                        let checked = if interrupted {
+                            None
+                        } else {
+                            Some(self.run_shell("verify", &verify, Some(task))?)
+                        };
+                        let Some((end, output)) =
+                            checked.filter(|(end, _)| *end != End::Interrupted)
+                        else {
                             self.dir.queue().update(&task.id, |t| {
                                 t.status = Status::Active;
                                 t.last_failure =
@@ -438,8 +446,7 @@ impl Worker {
                                 Ok(())
                             })?;
                             continue;
-                        }
-                        let (end, output) = self.run_shell("verify", &verify, Some(task))?;
+                        };
                         if !end.succeeded() {
                             let reason = format!(
                                 "The verify command `{verify}` failed ({}). Output:\n{output}",

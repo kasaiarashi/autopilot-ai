@@ -63,6 +63,10 @@ fn main() {
             "start_detaches_and_stop_kills_the_session",
             start_detaches_and_stop_kills_the_session,
         ),
+        (
+            "stop_during_verify_costs_no_attempt",
+            stop_during_verify_costs_no_attempt,
+        ),
         ("pause_waits_for_the_session", pause_waits_for_the_session),
         (
             "sessions_cannot_control_workers",
@@ -486,6 +490,25 @@ fn start_detaches_and_stop_kills_the_session() {
         !rig.home.join("survivor").exists(),
         "a grandchild survived STOP"
     );
+}
+
+fn stop_during_verify_costs_no_attempt() {
+    let rig = Rig::new();
+    let slow = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "verify": slow }] }));
+    rig.script(&["fake done"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the verify command", || {
+        job.logs_dir().join("verify-T1-0001.out").exists()
+    });
+    rig.ok(&["stop", &job.id]);
+    assert_eq!(job.load_state().unwrap().status, JobStatus::Stopped);
+    let task = &tasks(&job)[0];
+    assert_eq!((task.status, task.attempts), (Status::Active, 0));
 }
 
 fn pause_waits_for_the_session() {

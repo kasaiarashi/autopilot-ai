@@ -64,9 +64,14 @@ pub fn build(session: &Session) -> String {
             }
         }
         if let Some(verify) = &task.verify {
+            let shell = if cfg!(windows) {
+                "`cmd.exe` (not PowerShell or Git Bash, which treat quotes, paths and line endings differently)"
+            } else {
+                "`sh`"
+            };
             let _ = write!(
                 text,
-                "\n### Verification\nAfter your session the worker runs this command in the working directory. It must exit with 0, or the task opens again:\n\n    {verify}\n"
+                "\n### Verification\nAfter your session the worker runs this command in the working directory with {shell}. It must exit with 0, or the task opens again:\n\n    {verify}\n"
             );
         }
         if !task.last_failure.is_empty() {

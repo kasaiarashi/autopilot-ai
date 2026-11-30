@@ -18,7 +18,11 @@ pub enum Outcome {
 
 pub fn skill_file(agent: &Agent, user_home: &Path) -> Option<PathBuf> {
     let dir = agent.skill_dir.as_ref()?;
-    Some(user_home.join(dir).join("autopilot").join("SKILL.md"))
+    // Component by component, so that the path has the platform's separators only.
+    let mut path = user_home.to_path_buf();
+    path.extend(Path::new(dir).components());
+    path.extend(["autopilot", "SKILL.md"]);
+    Some(path)
 }
 
 /// True when the file is one that `install` wrote.

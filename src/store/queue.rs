@@ -22,6 +22,8 @@ pub enum Kind {
 pub enum Status {
     Open,
     Active,
+    /// A session said that the task is done. The worker has not checked that yet.
+    Reported,
     Done,
     Blocked,
 }
@@ -168,7 +170,10 @@ impl Queue {
     /// Ends a task as done or blocked.
     pub fn finish(&self, id: &str, status: Status, result: &str) -> Result<()> {
         self.update(id, |task| {
-            if matches!(task.status, Status::Done | Status::Blocked) {
+            if matches!(
+                task.status,
+                Status::Reported | Status::Done | Status::Blocked
+            ) {
                 bail!("task '{}' is already finished", task.id);
             }
             task.status = status;
@@ -217,7 +222,10 @@ pub fn lane_name(name: &str) -> Result<String> {
 }
 
 pub fn is_waiting(task: &Task) -> bool {
-    matches!(task.status, Status::Open | Status::Active)
+    matches!(
+        task.status,
+        Status::Open | Status::Active | Status::Reported
+    )
 }
 
 /// The next task of each lane that can start now. Inside a lane the order is: a task that is already

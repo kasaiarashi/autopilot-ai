@@ -98,6 +98,7 @@ pub fn task_style(status: Status) -> (&'static str, Style) {
     match status {
         Status::Open => ("○", DIM),
         Status::Active => ("▶", BLUE),
+        Status::Reported => ("◐", BLUE),
         Status::Done => ("✓", GREEN),
         Status::Blocked => ("✗", RED),
     }

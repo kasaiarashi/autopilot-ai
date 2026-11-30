@@ -279,6 +279,10 @@ impl Shared {
                 return Ok(false);
             }
         }
+        self.dir.queue().update(&task.id, |t| {
+            t.status = Status::Done;
+            Ok(())
+        })?;
         self.log(&format!("task {} done", task.id));
         self.notify(
             Level::Good,
@@ -392,7 +396,7 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
         return Ok(());
     }
     if end.succeeded() {
-        queue.finish(&task.id, Status::Done, &output)?;
+        queue.finish(&task.id, Status::Reported, &output)?;
         if shared.accept(&queue.get(&task.id)?, &spec.place)? {
             outcome.done = 1;
         }
@@ -646,7 +650,8 @@ fn agent_session(
             let now = queue.get(&task.id)?;
             outcome.reported = now.status != Status::Active && now.status != Status::Open;
             match now.status {
-                Status::Done => {
+                // `Done` is a report that no session made, such as one by hand during a session.
+                Status::Reported | Status::Done => {
                     let judged = Judged {
                         task: &now,
                         place,

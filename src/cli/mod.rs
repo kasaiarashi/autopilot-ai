@@ -1,6 +1,6 @@
 //! The command line.
 
-mod autostart;
+pub(crate) mod autostart;
 mod create;
 mod import;
 mod update;
@@ -95,13 +95,16 @@ enum Command {
     Pause(ControlArgs),
     /// Cancel a pause, or start a stopped job again
     Resume(JobArg),
-    /// Start a job's worker again when you log on to Windows
+    /// Start a job's worker again when you log on (Windows, macOS and Linux)
     Autostart {
         #[command(flatten)]
         job: JobArg,
         /// Remove the startup entry
         #[arg(long)]
         remove: bool,
+        /// Only say whether the job starts at logon
+        #[arg(long, conflicts_with = "remove")]
+        status: bool,
     },
     /// What the startup entry runs
     #[command(hide = true)]
@@ -558,8 +561,15 @@ pub fn run() -> Result<()> {
         Command::Stop(args) => control(&home, args, stop),
         Command::Pause(args) => control(&home, args, pause),
         Command::Resume(args) => resume(&home, &resolve_job(&home, args.job)?),
-        Command::Autostart { job, remove } => {
-            refuse_inside_session("change what starts with Windows")?;
+        Command::Autostart {
+            job,
+            remove,
+            status,
+        } => {
+            if status {
+                return autostart::report(&resolve_job(&home, job.job)?);
+            }
+            refuse_inside_session("change what starts at logon")?;
             autostart::autostart(&home, &resolve_job(&home, job.job)?.id, remove)
         }
         Command::Logon {
@@ -579,6 +589,9 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
+            // The worker that this starts reads its home from the environment, where a logon has none.
+            // SAFETY: this process has one thread here, so nothing reads the environment meanwhile.
+            unsafe { std::env::set_var("AUTOPILOT_HOME", &home) };
             let home = Home::new(home);
             if !now {
                 autostart::wait_after_logon();

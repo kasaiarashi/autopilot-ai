@@ -144,6 +144,10 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "the_system_starts_a_lost_worker_at_logon",
+            the_system_starts_a_lost_worker_at_logon,
+        ),
+        (
             "status_keeps_the_sections_apart",
             status_keeps_the_sections_apart,
         ),
@@ -1690,6 +1694,11 @@ fn perforce_tasks_are_submitted_by_autopilot() {
     assert_eq!(job.load_job().unwrap().perforce, Delivery::Submit);
     rig.script(&["fake p4-edit", "fake p4-new", "fake complete"]);
     assert_eq!(rig.run(&job), JobStatus::Completed);
+    let status = rig.ok(&["status", &job.id]);
+    assert!(
+        status.contains("autopilot submits each verified task"),
+        "{status}"
+    );
     let all = tasks(&job);
     assert_eq!((all[0].attempts, all[1].attempts), (0, 0), "{all:?}");
     let first = description(&rig, all[0].changelist.unwrap());
@@ -3155,6 +3164,133 @@ fn status_keeps_the_sections_apart() {
             .status
             .success()
     );
+}
+
+/// The real startup entry of this system, started the way the system starts it at a logon. It changes
+/// the user's startup entries for a moment, so it runs only when asked: CI sets the variable.
+fn the_system_starts_a_lost_worker_at_logon() {
+    if std::env::var_os("AUTOPILOT_TEST_AUTOSTART").is_none() {
+        println!("  (skipped: set AUTOPILOT_TEST_AUTOSTART to change real startup entries)");
+        return;
+    }
+    let rig = Rig::new();
+    let id = format!("autostart-test-{}", std::process::id());
+    let job = rig.create(serde_json::json!({ "id": id }));
+    let status = || rig.ok(&["autostart", "--status", &id]);
+    assert!(status().contains(": off"), "{}", status());
+
+    rig.script(&["fake slow"]);
+    rig.ok(&["start", &id]);
+    wait_until("the session", || !rig.calls().is_empty());
+    let enabled = rig.ok(&["autostart", &id]);
+    // Whatever happens below, the entry does not stay on the computer.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let said = status();
+        assert!(said.contains(": on."), "{enabled}\n{said}");
+        assert!(said.contains("starts again after a restart"), "{said}");
+        assert!(!said.contains("another autopilot"), "{said}");
+        assert!(rig.ok(&["status", &id]).contains("starts again at logon"));
+
+        // The computer goes down: the worker is gone and did not say goodbye.
+        kill(fs::read_to_string(job.pid_file()).unwrap().trim());
+        wait_until("the end of the worker", || !job.is_running());
+        rig.script(&["fake slow"]);
+        run_the_startup_entry(&id);
+        // The entry waits a minute before it looks.
+        let began = Instant::now();
+        while !job.is_running() {
+            assert!(
+                began.elapsed() < Duration::from_secs(150),
+                "the system did not bring the worker back\n{}",
+                startup_diagnosis(&id)
+            );
+            thread::sleep(Duration::from_millis(500));
+        }
+        // It stays: the system did not end it with the command that started it.
+        thread::sleep(Duration::from_secs(10));
+        assert!(job.is_running(), "{}", startup_diagnosis(&id));
+        wait_until("its session", || rig.calls().len() == 2);
+        rig.ok(&["stop", &id]);
+        assert!(status().contains("starts nothing"), "{}", status());
+    }));
+    rig.ok(&["autostart", "--remove", &id]);
+    if let Err(failure) = result {
+        std::panic::resume_unwind(failure);
+    }
+    assert!(status().contains(": off"), "{}", status());
+}
+
+/// Starts the entry through the system's own startup machinery.
+fn run_the_startup_entry(id: &str) {
+    let run = |program: &str, arguments: &[&str]| {
+        let output = Command::new(program).args(arguments).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{program} {arguments:?}: {output:?}"
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    if cfg!(windows) {
+        // What Windows does at a logon: it runs the line of the entry.
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let query = run("reg", &["query", key, "/v", &format!("autopilot {id}")]);
+        let line = query
+            .lines()
+            .find_map(|line| line.split_once("REG_SZ"))
+            .expect("the entry")
+            .1
+            .trim()
+            .to_string();
+        let output = run_shell_with_input(&line, "");
+        assert!(output.status.success(), "{output:?}");
+    } else if cfg!(target_os = "macos") {
+        let user = run("id", &["-u"]);
+        let file = std::env::home_dir()
+            .unwrap()
+            .join("Library/LaunchAgents")
+            .join(format!("io.github.autopilot.{id}.plist"));
+        // Loading an agent runs it, as a login does.
+        run(
+            "launchctl",
+            &["bootstrap", &format!("gui/{user}"), file.to_str().unwrap()],
+        );
+    } else {
+        run(
+            "systemctl",
+            &["--user", "start", &format!("autopilot-{id}.service")],
+        );
+    }
+}
+
+fn startup_diagnosis(id: &str) -> String {
+    let said = |program: &str, arguments: &[&str]| {
+        Command::new(program)
+            .args(arguments)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout).into_owned()
+                    + &String::from_utf8_lossy(&o.stderr)
+            })
+            .unwrap_or_default()
+    };
+    if cfg!(target_os = "macos") {
+        let user = said("id", &["-u"]);
+        said(
+            "launchctl",
+            &[
+                "print",
+                &format!("gui/{}/io.github.autopilot.{id}", user.trim()),
+            ],
+        )
+    } else if cfg!(windows) {
+        String::new()
+    } else {
+        said("journalctl", &["--user", "-n", "50", "--no-pager"])
+            + &said(
+                "systemctl",
+                &["--user", "status", &format!("autopilot-{id}.service")],
+            )
+    }
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

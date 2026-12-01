@@ -24,7 +24,8 @@ pub struct Config {
     /// folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<String>,
-    /// What sessions do in Perforce. Unset: `submit` when the project is in a Perforce workspace.
+    /// What autopilot does with finished tasks in Perforce. Unset: `submit` when the project is in a
+    /// Perforce workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub perforce: Option<Delivery>,
     /// What the check for unopened changes looks at, as `p4` file arguments from the project folder.

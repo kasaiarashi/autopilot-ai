@@ -22,7 +22,17 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # A runner has no systemd user session of its own.
+      - name: Start a user session (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
       - run: cargo test --locked
+        env:
+          # The startup entry of each system is registered and started for real.
+          AUTOPILOT_TEST_AUTOSTART: "1"
 
   installers:
     runs-on: ubuntu-latest

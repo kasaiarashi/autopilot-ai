@@ -1,5 +1,6 @@
 //! The commands that show what is going on: status, job list, limits, logs and the live transcripts.
 
+use crate::cli::autostart::Startup;
 use crate::say;
 use crate::store::{Delivery, Home, Job, JobDir, JobState, JobStatus, SharedLimits, Status, Task};
 use crate::ui::{self, BLUE, BOLD, CYAN, DIM, HEADING, MAGENTA, RED, YELLOW, paint};
@@ -85,10 +86,23 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
     field("project", job.project().display().to_string());
     field("data", dir.root().display().to_string());
     field("temp", job.temp.display().to_string());
+    // A system that cannot be asked says nothing here; `autostart --status` says why.
+    match crate::cli::autostart::startup(&job.id) {
+        Ok(Startup::On { .. }) => field("startup", "starts again at logon if running".to_string()),
+        Ok(Startup::Disabled { .. }) => field(
+            "startup",
+            paint(YELLOW, "disabled: see `autopilot autostart --status`"),
+        ),
+        Ok(Startup::Off) => field("startup", paint(DIM, "off (`autopilot autostart`)")),
+        Err(_) => {}
+    }
     match job.perforce {
         Delivery::Off => {}
         Delivery::Changelist => field("perforce", "changelists stay pending".to_string()),
-        Delivery::Submit => field("perforce", "sessions submit".to_string()),
+        Delivery::Submit => field(
+            "perforce",
+            "autopilot submits each verified task".to_string(),
+        ),
     }
     if let Some(tree) = &job.worktree {
         field("branch", tree.branch.clone());

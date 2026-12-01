@@ -91,6 +91,14 @@ pub fn build(session: &Session) -> String {
             )
     };
     let mut text = fill(BASE);
+    let archive = crate::cleanup::notes_archive(dir);
+    if archive.is_file() {
+        let _ = write!(
+            text,
+            "\nOlder notes are in `{}`. Search it for what you need; never read it whole.\n",
+            archive.display()
+        );
+    }
     text.push('\n');
     text.push_str(&fill(section));
 

@@ -104,6 +104,12 @@ pub struct CleanupConfig {
     pub job_days: u64,
     /// The size at which a session transcript starts over. One older part is kept.
     pub max_transcript_mb: u64,
+    /// Between sessions, older notes move to `notes.archive.md` when the notes grow past this. 40 is a
+    /// good size.
+    pub notes_max_kb: u64,
+    /// Between sessions, files of a job's temp folder older than this are deleted, unless the notes
+    /// name them.
+    pub temp_days: u64,
 }
 
 impl Default for CleanupConfig {
@@ -113,6 +119,8 @@ impl Default for CleanupConfig {
             log_days: 14,
             job_days: 30,
             max_transcript_mb: 5,
+            notes_max_kb: 0,
+            temp_days: 0,
         }
     }
 }

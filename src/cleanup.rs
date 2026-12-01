@@ -140,6 +140,153 @@ fn age_days(job: &Job, state: &JobState) -> Option<u64> {
     u64::try_from(days).ok()
 }
 
+/// The notes file that older sections move to.
+pub fn notes_archive(dir: &JobDir) -> PathBuf {
+    dir.root().join("notes.archive.md")
+}
+
+/// Splits the notes so that what stays is at most `limit` bytes: the text before the first section, then
+/// the newest sections. Returns what stays and what goes to the archive. Nothing is lost.
+fn split_notes(text: &str, limit: usize) -> Option<(String, String)> {
+    if text.len() <= limit {
+        return None;
+    }
+    let mut starts: Vec<usize> = text.match_indices("\n## ").map(|(at, _)| at + 1).collect();
+    if text.starts_with("## ") {
+        starts.insert(0, 0);
+    }
+    let header_end = starts.first().copied().unwrap_or(text.len());
+    let (header, body) = text.split_at(header_end);
+    // The oldest whole sections go first.
+    for start in starts.iter().skip(1) {
+        if header.len() + text.len() - start <= limit {
+            return Some((
+                format!("{header}{}", &text[*start..]),
+                text[header_end..*start].to_string(),
+            ));
+        }
+    }
+    // The newest section, or notes without sections, are too long by themselves: the oldest lines go.
+    let last = starts.last().copied().unwrap_or(0);
+    let (earlier, newest) = if starts.is_empty() {
+        ("", text)
+    } else {
+        (&text[header_end..last], &text[last..])
+    };
+    let header = if starts.is_empty() { "" } else { header };
+    let room = limit.saturating_sub(header.len());
+    let mut cut = newest.len();
+    for (at, _) in newest.match_indices('\n').rev() {
+        if newest.len() - (at + 1) > room {
+            break;
+        }
+        cut = at + 1;
+    }
+    if header.len() > limit {
+        // Even the first part is too long: only its start stays.
+        let end = header[..header.floor_char_boundary(limit)]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        return Some((
+            header[..end].to_string(),
+            format!("{}{body}", &header[end..]),
+        ));
+    }
+    Some((
+        format!("{header}{}", &newest[cut..]),
+        format!("{earlier}{}", &newest[..cut]),
+    ))
+}
+
+/// True when the notes are longer than the settings allow.
+pub fn notes_too_long(dir: &JobDir, config: &Config) -> bool {
+    let limit = config.cleanup.notes_max_kb * 1024;
+    limit > 0 && fs::metadata(dir.notes_file()).is_ok_and(|m| m.len() > limit)
+}
+
+/// Moves the oldest notes to the archive. Call it only while no session runs: a session can rewrite the
+/// notes. The archive is written first, so a failure in between can double text, never lose it.
+pub fn trim_notes(dir: &JobDir, config: &Config) -> Result<bool> {
+    if !notes_too_long(dir, config) {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(dir.notes_file())?;
+    let limit = usize::try_from(config.cleanup.notes_max_kb * 1024)?;
+    let Some((stays, goes)) = split_notes(&text, limit) else {
+        return Ok(false);
+    };
+    let mut archive = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(notes_archive(dir))?;
+    std::io::Write::write_all(&mut archive, goes.as_bytes())?;
+    archive.sync_all()?;
+    store::write_atomic(&dir.notes_file(), &stays)?;
+    Ok(true)
+}
+
+/// Deletes the old files of a job's temp folder that the notes do not name. A link or junction is left
+/// alone and never followed, so nothing outside the folder is touched. Returns the number of files and
+/// bytes. Call it only while no session runs.
+pub fn old_temp_files(dir: &JobDir, job: &Job, config: &Config) -> Result<(u64, u64)> {
+    let days = config.cleanup.temp_days;
+    // Only a folder that is named after the job is ours.
+    let ours = job.temp.file_name() == Some(job.id.as_ref())
+        && fs::symlink_metadata(&job.temp).is_ok_and(|m| m.is_dir());
+    if days == 0 || !ours {
+        return Ok((0, 0));
+    }
+    let mut notes = fs::read_to_string(dir.notes_file()).unwrap_or_default();
+    notes.push_str(&fs::read_to_string(notes_archive(dir)).unwrap_or_default());
+    let notes = notes.replace('\\', "/").to_lowercase();
+    let mut removed = (0, 0);
+    sweep_temp(
+        &job.temp,
+        &job.temp,
+        &notes,
+        Duration::from_secs(days.saturating_mul(DAY)),
+        &mut removed,
+    );
+    Ok(removed)
+}
+
+fn sweep_temp(root: &Path, folder: &Path, notes: &str, age: Duration, removed: &mut (u64, u64)) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(data) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if data.file_type().is_symlink() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        // A named folder keeps what is in it. Very short names would match any text.
+        let named = notes.contains(&relative) || (name.len() > 4 && notes.contains(&name));
+        if named {
+            continue;
+        }
+        if data.is_dir() {
+            sweep_temp(root, &path, notes, age, removed);
+            // Fails for a folder that still holds something.
+            if older_than(&path, age) {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if older_than(&path, age) && fs::remove_file(&path).is_ok() {
+            removed.0 += 1;
+            removed.1 += data.len();
+        }
+    }
+}
+
 /// Deletes a job's own temp folder. The folder around it, which the user can choose, is not touched.
 pub fn remove_temp(job: &Job) -> Result<()> {
     // Only a folder that is named after the job is ours.
@@ -245,6 +392,94 @@ pub fn remove_job(home: &Home, dir: &JobDir, force: bool) -> Result<Vec<String>>
 mod tests {
     use super::*;
     use crate::store::RunningSession;
+
+    #[test]
+    fn notes_shrink_and_lose_nothing() {
+        let section = |n: u32| format!("## item {n}\n{}\n", "words and words\n".repeat(200));
+        let header = "# Notes\nStanding rule.\n";
+        let text = format!("{header}{}", (1..=60).map(section).collect::<String>());
+        assert!(text.len() > 180 * 1024);
+        let (stays, goes) = split_notes(&text, 40 * 1024).unwrap();
+        assert!(stays.len() <= 40 * 1024);
+        assert!(stays.starts_with(header) && stays.contains("## item 60"));
+        assert!(!stays.contains("## item 1\n"));
+        assert_eq!(format!("{header}{goes}{}", &stays[header.len()..]), text);
+        // One section that is too long by itself, and notes without sections.
+        for text in [
+            format!("{header}## only\n{}", "a line\n".repeat(10_000)),
+            "a line\n".repeat(10_000),
+        ] {
+            let (stays, goes) = split_notes(&text, 4096).unwrap();
+            assert!(stays.len() <= 4096, "{}", stays.len());
+            assert_eq!(goes.len() + stays.len(), text.len());
+        }
+        assert!(split_notes("short", 4096).is_none());
+    }
+
+    #[test]
+    fn old_temp_files_go_but_not_named_ones_or_anything_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = JobDir::at("job-1", root.path().join("jobs").join("job-1"));
+        fs::create_dir_all(dir.root()).unwrap();
+        let temp = root.path().join("temp").join("job-1");
+        let outside = root.path().join("outside");
+        for folder in [temp.join("deep"), temp.join("kept-folder"), outside.clone()] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let old = |path: PathBuf| {
+            fs::write(&path, "x").unwrap();
+            let before = SystemTime::now() - Duration::from_secs(10 * DAY);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before)
+                .unwrap();
+        };
+        old(temp.join("deep").join("old.log"));
+        old(temp.join("proof-image.png"));
+        old(temp.join("kept-folder").join("inside.log"));
+        old(outside.join("precious.log"));
+        fs::write(temp.join("new.log"), "x").unwrap();
+        // A way out of the folder: a junction on Windows, a link elsewhere.
+        let link = temp.join("way-out");
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        fs::write(
+            dir.notes_file(),
+            "See Proof-Image.png and the folder kept-folder.",
+        )
+        .unwrap();
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": "job-1", "title": "t", "goal": "g", "acceptance": "a",
+            "workdir": root.path(), "temp": temp, "created": "now"
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        assert_eq!(old_temp_files(&dir, &job, &config).unwrap(), (0, 0));
+        config.cleanup.temp_days = 3;
+        assert_eq!(old_temp_files(&dir, &job, &config).unwrap().0, 1);
+        assert!(!temp.join("deep").join("old.log").exists());
+        for kept in [
+            temp.join("proof-image.png"),
+            temp.join("kept-folder").join("inside.log"),
+            temp.join("new.log"),
+            outside.join("precious.log"),
+        ] {
+            assert!(kept.is_file(), "{}", kept.display());
+        }
+    }
 
     #[test]
     fn keeps_the_newest_sessions_and_the_running_ones() {

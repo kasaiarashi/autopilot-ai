@@ -1,6 +1,6 @@
 [package]
 name = "autopilot"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 description = "Runs AI coding agents unattended until a task is complete"
 license = "MIT"
@@ -11,10 +11,13 @@ publish = false
 anstream = "1.0.0"
 anstyle = "1.0.14"
 anyhow = "1.0.105"
+base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+flate2 = "1"
 fs4 = "1.1.0"
+hmac = "0.12"
 process-wrap = { version = "11.0.0", features = ["std"] }
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }

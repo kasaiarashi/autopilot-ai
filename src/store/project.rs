@@ -13,7 +13,8 @@ const GITIGNORE: &str =
     "# Written by autopilot. To share the settings: git add -f .autopilot/config.toml\n*\n";
 
 const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They go over your own settings (`autopilot config show`).
-# `agents`, `session` and the Teams, Slack and ntfy addresses are allowed only in your own settings.
+# `agents`, `session`, `bots` and the Teams, Slack and ntfy addresses are allowed only in your own
+# settings.
 
 # default_agent = "claude"
 # Agents that take over, in order, at a usage limit.

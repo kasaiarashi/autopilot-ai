@@ -9,7 +9,7 @@ use super::prompt;
 use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
 use crate::git;
-use crate::notify::{Level, Note, Notifier};
+use crate::notify::{Channel, Level, Note, Notifier};
 use crate::notify_command;
 use crate::perforce::submit::At;
 use crate::perforce::{self, hook, submit};
@@ -83,7 +83,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(home: Home, dir: JobDir, job: Job, config: Config) -> Self {
         Self {
-            notifier: Notifier::from_config(&config),
+            notifier: Notifier::from_config(&config, job.project()),
             home,
             dir,
             job,
@@ -115,20 +115,45 @@ impl Shared {
             "lines": note.lines,
         });
         append(&self.dir.events_file(), &entry.to_string());
-        for (channel, result) in self.notifier.send(&note) {
-            if let Err(error) = result {
-                self.log(&format!("{} note not sent: {error}", channel.name()));
-            }
+        if let Err(error) = self.notify_channels(&note) {
+            self.log(&format!("note pictures: {error:#}"));
         }
         if let Err(error) = self.notify_by_command(&note) {
             self.log(&format!("note not sent: {error:#}"));
         }
     }
 
-    /// Where sessions put proof pictures. `None` when no notify command takes them.
+    /// Sends to the webhooks, ntfy and the bot, with the pictures that are due for a bot.
+    fn notify_channels(&self, note: &Note) -> Result<()> {
+        let takes = self.notifier.takes_pictures();
+        // One at a time: two notes must not take the same pictures.
+        let _guard = takes.then(|| self.notes.lock());
+        let sent = self.dir.root().join("bot-pictures-sent.json");
+        let folder = self.picture_dir().filter(|_| takes);
+        let due = notify_command::Due::find(&self.config.notify, folder.as_deref(), &sent);
+        // A broken record of pictures must not keep the note back.
+        let pictures = due.as_ref().map_or(&[][..], |due| &due.chosen);
+        let mut bot_failed = false;
+        for (channel, result) in self.notifier.send_with(note, pictures) {
+            if let Err(error) = result {
+                bot_failed |= matches!(channel, Channel::TeamsBot);
+                self.log(&format!("{} note not sent: {error}", channel.name()));
+            }
+        }
+        let due = due?;
+        // What did not go is offered again.
+        if !bot_failed {
+            due.record(&sent)?;
+        }
+        Ok(())
+    }
+
+    /// Where sessions put proof pictures. `None` when nothing takes them.
     pub fn picture_dir(&self) -> Option<PathBuf> {
         let notify = &self.config.notify;
-        notify.command.as_ref()?;
+        if notify.command.is_none() && !self.notifier.takes_pictures() {
+            return None;
+        }
         Some(match &notify.picture_dir {
             Some(folder) => self.job.project().join(folder),
             None => self.job.temp.join("pictures"),

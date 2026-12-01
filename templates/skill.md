@@ -84,6 +84,6 @@ autopilot job create --from <plan file> --start
 ```
 Add `--worktree` if the user chose it. Then run `autopilot status` and tell the user the job id, that the worker runs in the background (closing this session does not stop it), and how to follow it: `{{invoke}} status`, `pause`, `stop`.
 
-If `autopilot doctor` shows no Teams or Slack webhook, tell the user once that notes are off and that they can run `autopilot config set teams-webhook -` or `autopilot config set slack-webhook -` in their own terminal and paste the URL there. Do not ask them to paste a webhook URL into this chat.
+If `autopilot doctor` says that notes are off, tell the user once that notes are off and that they can run `autopilot config set teams-webhook -` or `autopilot config set slack-webhook -` in their own terminal and paste the URL there. For a Teams or Slack bot of their own, the command is `autopilot bot add`. Do not ask them to paste a webhook URL or a bot's secret into this chat.
 
 Then end your reply. Do not wait for the worker and do not check on it again unless the user asks.

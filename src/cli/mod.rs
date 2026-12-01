@@ -1,6 +1,7 @@
 //! The command line.
 
 pub(crate) mod autostart;
+mod bot;
 mod create;
 mod import;
 mod session;
@@ -169,6 +170,9 @@ enum Command {
     /// Check Teams and Slack notes
     #[command(subcommand)]
     Notify(NotifyCommand),
+    /// Chat bots for notes: set them up once, and share them or give a project its own
+    #[command(subcommand)]
+    Bot(bot::BotCommand),
 }
 
 #[derive(Args)]
@@ -517,7 +521,11 @@ enum ReviewCommand {
 #[derive(Subcommand)]
 enum NotifyCommand {
     /// Send a test note to every configured channel
-    Test,
+    Test {
+        /// A PNG file to show in the note of a bot that takes pictures
+        #[arg(long)]
+        picture: Vec<PathBuf>,
+    },
 }
 
 pub fn run() -> Result<()> {
@@ -707,7 +715,8 @@ pub fn run() -> Result<()> {
         },
         Command::Clean { dry_run, finished } => clean(&home, dry_run, finished),
         Command::Task(command) => task(&home, command),
-        Command::Notify(NotifyCommand::Test) => notify_test(&home),
+        Command::Notify(NotifyCommand::Test { picture }) => notify_test(&home, &picture),
+        Command::Bot(command) => bot::run(&home, command),
     }
 }
 
@@ -1370,6 +1379,24 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
                     *url = Some("(set, hidden)".into());
                 }
             }
+            let choices = config
+                .bots
+                .default
+                .iter_mut()
+                .chain(config.bots.projects.values_mut());
+            for storage in choices.filter_map(|choice| choice.storage.as_mut()) {
+                if storage.key.is_some() {
+                    storage.key = Some("(set, hidden)".into());
+                }
+            }
+            for found in config.bots.list.values_mut() {
+                let key = found.storage.as_mut().map(|storage| &mut storage.key);
+                for secret in std::iter::once(&mut found.secret).chain(key) {
+                    if secret.is_some() {
+                        *secret = Some("(set, hidden)".into());
+                    }
+                }
+            }
             say!(
                 "{}",
                 paint(DIM, format!("# {}", home.config_file().display()))
@@ -1676,12 +1703,20 @@ fn doctor(home: &Home) -> Result<()> {
         say!("      {}", paint(DIM, program.display()));
     }
     say!("\n{}", paint(HEADING, "SETTINGS"));
-    let channels = Notifier::from_config(&config).channels();
+    let notifier = Notifier::from_config(&config, project.folder());
+    for problem in notifier.problems() {
+        say!("  {}", ui::warn(problem));
+    }
+    let mut channels = notifier.channels();
+    // The command itself is not shown: it can hold a secret.
+    if config.notify.command.is_some() {
+        channels.push("your notify command");
+    }
     if channels.is_empty() {
         say!(
             "  {}",
             ui::warn(
-                "notes are off (`autopilot config set teams-webhook -`, `slack-webhook -` or `ntfy-url -`)"
+                "notes are off (`autopilot config set teams-webhook -`, `slack-webhook -`, `ntfy-url -` or `notify-command <command>`, or `autopilot bot add`)"
             )
         );
     } else {
@@ -1702,13 +1737,19 @@ fn doctor(home: &Home) -> Result<()> {
     Ok(())
 }
 
-fn notify_test(home: &Home) -> Result<()> {
+fn notify_test(home: &Home, pictures: &[PathBuf]) -> Result<()> {
     let config = current_config(home)?;
-    let notifier = Notifier::from_config(&config);
+    let notifier = Notifier::from_config(&config, current_project(home)?.folder());
     if !notifier.is_configured() && config.notify.command.is_none() {
         bail!(
-            "no channel is set (`autopilot config set teams-webhook -`, `slack-webhook -` or `ntfy-url -`)"
+            "no channel is set (`autopilot config set teams-webhook -`, `slack-webhook -`, `ntfy-url -` or `notify-command <command>`, or `autopilot bot add`)"
         );
+    }
+    if !pictures.is_empty() && !notifier.takes_pictures() {
+        bail!("no bot of this project takes pictures (see `autopilot bot add --storage-account`)");
+    }
+    if let Some(missing) = pictures.iter().find(|picture| !picture.is_file()) {
+        bail!("there is no file {}", missing.display());
     }
     let note = Note {
         level: Level::Info,
@@ -1730,7 +1771,7 @@ fn notify_test(home: &Home) -> Result<()> {
         )?;
         say!("{}", ui::ok("command: accepted"));
     }
-    let results = notifier.send(&note);
+    let results = notifier.send_with(&note, pictures);
     let mut failed = false;
     for (channel, result) in results {
         match result {

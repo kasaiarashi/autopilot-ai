@@ -62,30 +62,60 @@ fn find(folder: &Path, depth: u32, found: &mut Vec<(std::time::SystemTime, Strin
     }
 }
 
+/// The pictures that go with the next note.
+pub struct Due {
+    sent: Sent,
+    now: i64,
+    new: Vec<String>,
+    /// The newest first.
+    pub chosen: Vec<PathBuf>,
+}
+
+impl Due {
+    /// `sent_file` keeps which pictures went out, apart for each way that notes go.
+    pub fn find(config: &NotifyConfig, folder: Option<&Path>, sent_file: &Path) -> Result<Self> {
+        let sent: Sent = store::read_json(sent_file)?.unwrap_or_default();
+        let now = chrono::Local::now().timestamp();
+        let wait = i64::try_from(config.picture_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+        let mut new = Vec::new();
+        if let Some(folder) = folder.filter(|_| now.saturating_sub(sent.last) >= wait) {
+            find(folder, 0, &mut new);
+            new.retain(|(_, key, _)| !sent.pictures.contains(key));
+            new.sort();
+            new.reverse();
+        }
+        let chosen = new
+            .iter()
+            .take(config.max_pictures as usize)
+            .map(|(_, _, path)| path.clone())
+            .collect();
+        Ok(Self {
+            sent,
+            now,
+            new: new.into_iter().map(|(_, key, _)| key).collect(),
+            chosen,
+        })
+    }
+
+    /// Notes that the chosen pictures went out.
+    pub fn record(mut self, sent_file: &Path) -> Result<()> {
+        if self.chosen.is_empty() {
+            return Ok(());
+        }
+        self.sent.last = self.now;
+        // The older ones are passed over: a note shows how things stand now.
+        self.sent.pictures.extend(self.new);
+        store::write_json(sent_file, &self.sent)
+    }
+}
+
 /// Runs the command for one note. Returns how many pictures went with it.
 pub fn send(call: &Call, note: &Note) -> Result<usize> {
     let Some(command) = &call.config.command else {
         return Ok(0);
     };
-    let mut sent: Sent = store::read_json(call.sent)?.unwrap_or_default();
-    let now = chrono::Local::now().timestamp();
-    let wait = i64::try_from(call.config.picture_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
-    let mut chosen = Vec::new();
-    let mut new = Vec::new();
-    if let Some(folder) = call
-        .pictures
-        .filter(|_| now.saturating_sub(sent.last) >= wait)
-    {
-        find(folder, 0, &mut new);
-        new.retain(|(_, key, _)| !sent.pictures.contains(key));
-        new.sort();
-        new.reverse();
-        chosen = new
-            .iter()
-            .take(call.config.max_pictures as usize)
-            .map(|(_, _, path)| path.clone())
-            .collect();
-    }
+    let due = Due::find(call.config, call.pictures, call.sent)?;
+    let chosen = due.chosen.clone();
     // Copies in a folder of their own, for a command that takes a folder.
     let outbox = call.scratch.join("note-pictures");
     if outbox.exists() {
@@ -142,12 +172,7 @@ pub fn send(call: &Call, note: &Note) -> Result<usize> {
         );
     }
     // Only now: what a failed command did not take is offered again.
-    if !chosen.is_empty() {
-        sent.last = now;
-        // The older ones are passed over: a note shows how things stand now.
-        sent.pictures.extend(new.into_iter().map(|(_, key, _)| key));
-        store::write_json(call.sent, &sent)?;
-    }
+    due.record(call.sent)?;
     Ok(chosen.len())
 }
 

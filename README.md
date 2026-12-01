@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="public/Autopilot-Logo.png" alt="autopilot logo" width="160">
+</p>
+
 # autopilot
 
 Hand a task to your AI coding agent and walk away. `autopilot` runs fresh agent sessions in the background, one after another or in parallel, until the goal is met, and posts progress to Microsoft Teams, Slack or ntfy.
@@ -319,6 +323,57 @@ autopilot notify test
 
 Notes contain task titles, results and short error output. Do not point them at a channel that must not see these. On the public ntfy server, anyone who knows a topic name can read it.
 
+## Bots
+
+A bot is another way to get the same notes, for a team or company that runs its own Azure Bot or Slack app. For one channel, a webhook above is less work. autopilot hosts no bot: yours talks to Microsoft or Slack straight from your computer.
+
+You set a bot up **once**. Every project can share it, and each can have its own channel, another bot or none:
+
+```sh
+autopilot bot add company --type teams --tenant <tenant id> --app-id <app id> --channel "<channel link or id>"
+autopilot bot add chat --type slack --channel C0123456789      # both ask for the secret
+
+autopilot bot use company                        # every project shares it
+autopilot bot use company --channel "<link>" --project   # this project: same bot, its own channel
+autopilot bot use chat --project                 # this project: another bot
+autopilot bot use none --project                 # this project: no bot
+autopilot bot unset --project                    # this project: back to the shared one
+
+autopilot bot list
+autopilot notify test                            # run it in the project folder
+```
+
+- **Where it is kept:** bots and all choices are in **your own** config, also those made with `--project`. A project's `config.toml` cannot set or choose a bot. So each person who clones a project makes their own choice.
+- **Secrets:** `bot add` reads the secret from standard input. `--secret-command "<command>"` (and `--storage-key-command`) gets it from the output of a command instead, such as `sops decrypt --extract '["bot_secret"]' secrets/bots.enc.yaml` or the command of another secret manager. The command runs where the worker runs, with 30 seconds, and once when the worker starts: restart the worker after a rotation. If it fails, the note says so and shows nothing that the command printed. To keep it out of the config file, use `--secret-env AUTOPILOT_BOT_<NAME>` and set that variable where the worker runs, also for a worker that starts at logon. The name must start with `AUTOPILOT_BOT_`: agent sessions get no such variable. A secret in the config file is hidden by `config show`, but an agent with full permissions can still read the file.
+- **With other channels:** a bot adds to the webhooks, ntfy and notify command that are set. It does not replace them, so remove those that would post the same note twice.
+- **Limits:** bots do not read replies. A Teams bot can show pictures (below). A Slack bot sends text only; for pictures there, use a notify command.
+- A worker that runs reads the settings when it starts: `pause` and `resume` it after a change.
+
+**Setting up a Teams bot** (your organization may need an administrator for these steps):
+
+1. In Azure, create an **Azure Bot** of the type *Single Tenant*, and a client secret for its app registration. Note the tenant id, app id and secret.
+2. Under the bot's **Channels**, add **Microsoft Teams**.
+3. Run `autopilot bot add`, then `autopilot bot teams-app <name>`. It makes the app file, with the autopilot logo. Teams shows who made the app: give your company with `--developer`, `--website`, `--privacy-url` and `--terms-url` (https addresses). To update an app that Teams has, raise `--version`. In Teams, upload it (**Apps** → **Manage your apps** → **Upload an app**) and add it to each team that gets notes. A bot cannot post to a team that does not have it.
+4. In Teams, choose **Get link to channel** and give that link as `--channel`.
+
+The public addresses are used unless you give `--service-url` (such as a regional or government cloud address) or `--login-url`.
+
+**Pictures in Teams.** A Teams bot cannot upload files to a channel. So it puts each picture into a **private** Azure Blob container of yours, and the note's card shows it through a link that can only read that picture:
+
+```sh
+autopilot bot add company --type teams --tenant <tenant id> --app-id <app id> --channel "<link>" \
+  --storage-account <account> --storage-container <container>    # asks for the secret, then the account key
+autopilot notify test --picture shot.png
+```
+
+- Projects that share a bot can each have their own storage: give the same options to `autopilot bot use <name> --project`. A later `bot use` without them goes back to the bot's storage.
+- `--storage-key-env AUTOPILOT_BOT_<NAME>` keeps the account key out of the config file.
+- A link works for 30 days (`--link-days`). **Anyone who has the link can see the picture until then.**
+- autopilot deletes nothing. To remove old pictures, add a lifecycle rule to the storage account.
+- Which pictures go, and how often, is as for a notify command: see `picture_dir`, `picture_hours` and `max_pictures` below. A picture that cannot be uploaded does not keep the note back, and is offered again.
+
+**Setting up a Slack bot:** create a Slack app, give it the bot scope `chat:write`, install it, and use its bot token (`xoxb-...`). Invite it to each channel that gets notes (`/invite @yourbot`). For its picture, upload [the autopilot logo](public/Autopilot-Logo.png) in the app's settings.
+
 ## Your own notify command and pictures
 
 ```sh
@@ -328,7 +383,7 @@ autopilot notify test
 
 The command runs for every note, in the project folder, with `AUTOPILOT_NOTE_FILE` naming a JSON file: `level`, `title`, `lines`, `pictures` (copies of new PNG files) and `picture_folder` (the folder that holds just those). It has 120 seconds. A failure is logged and never stops the worker.
 
-Sessions are told to save proof pictures in `pictures` in the job's temp folder, or in `picture_dir` (`[notify]`; a project may name only a folder inside it). Pictures go at most every `picture_hours` (4) hours, the newest `max_pictures` (2); older new ones are passed over. A picture counts as sent only when the command exits with 0, so one that a failing command did send can come again.
+When a notify command or a Teams bot with storage takes pictures, sessions are told to save proof pictures in `pictures` in the job's temp folder, or in `picture_dir` (`[notify]`; a project may name only a folder inside it). Pictures go at most every `picture_hours` (4) hours, the newest `max_pictures` (2); older new ones are passed over. A picture counts as sent only when the command exits with 0, so one that a failing command did send can come again.
 
 ## Start at logon
 
@@ -395,7 +450,7 @@ Sessions are told to put every temporary file in `temp/<job>/`, and it is also t
 
 `~/.autopilot/` (or `AUTOPILOT_HOME`) holds your own `config.toml`, the list of jobs created on this computer, usage limits, locks and git worktrees (`worktree-dir` moves those).
 
-The project's `config.toml` goes over yours. Because it can arrive with a repository, it **cannot define agents, set Teams, Slack or ntfy addresses, or choose the permissions of the startup session**, and a job folder that is not on this computer's list is never run. To share the project settings: `git add -f .autopilot/config.toml`.
+The project's `config.toml` goes over yours. Because it can arrive with a repository, it **cannot define agents, set Teams, Slack or ntfy addresses, set or choose bots, or choose the permissions of the startup session**, and a job folder that is not on this computer's list is never run. To share the project settings: `git add -f .autopilot/config.toml`.
 
 ### Cleanup
 

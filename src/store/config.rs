@@ -42,6 +42,9 @@ pub struct Config {
     #[serde(skip_serializing_if = "SessionConfig::is_empty")]
     pub session: SessionConfig,
     pub notify: NotifyConfig,
+    /// The chat bots, and which one each project uses. Only your own settings may set them.
+    #[serde(skip_serializing_if = "BotsConfig::is_empty")]
+    pub bots: BotsConfig,
     /// The safeguards. A project's own are used only after `autopilot trust`.
     pub policy: Policy,
     pub cleanup: CleanupConfig,
@@ -104,6 +107,155 @@ impl SessionConfig {
             let name = folder.display().to_string().replace('\\', "/");
             self.projects.insert(name, permissions);
         }
+    }
+}
+
+/// What a secret of a bot may be named in the environment. No session or command gets a variable that
+/// starts with it.
+pub const BOT_VARIABLES: &str = "AUTOPILOT_BOT_";
+
+/// Stands for "no bot" where a bot is chosen.
+pub const NO_BOT: &str = "none";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BotKind {
+    /// An Azure Bot that is installed in the team.
+    Teams,
+    /// A Slack app with a bot token.
+    Slack,
+}
+
+/// A bot's account. Several projects can share one, each with a channel of its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bot {
+    pub kind: BotKind,
+    /// Where the notes go, when a choice of this bot names no other channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The client secret (Teams) or the bot token (Slack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// The environment variable that holds the secret instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<String>,
+    /// A command whose output is the secret, such as `sops decrypt --extract ...`. It goes before the
+    /// variable and the setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_command: Option<String>,
+    /// Teams: the directory (tenant) id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Teams: the bot's application (client) id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// Where messages are sent, instead of the public service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_url: Option<String>,
+    /// Teams: where the bot signs in, instead of the public service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    /// Teams: where the pictures of notes go. Without it, notes have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
+}
+
+/// A private Azure Blob container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    pub account: String,
+    pub container: String,
+    /// The account key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The environment variable that holds the key instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    /// A command whose output is the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_command: Option<String>,
+    /// The address of the blob service, instead of the account's public one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// How long the link to a picture works.
+    #[serde(default = "Storage::usual_link_days")]
+    pub link_days: u32,
+}
+
+impl Storage {
+    pub fn usual_link_days() -> u32 {
+        30
+    }
+}
+
+/// A choice of a bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotChoice {
+    /// A bot's name, or `none`.
+    pub bot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// Teams: where the pictures go, instead of the bot's own storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BotsConfig {
+    /// For every project that has no choice of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<BotChoice>,
+    /// By project folder.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, BotChoice>,
+    /// By name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub list: BTreeMap<String, Bot>,
+}
+
+impl BotsConfig {
+    fn is_empty(&self) -> bool {
+        self.default.is_none() && self.projects.is_empty() && self.list.is_empty()
+    }
+
+    /// The choice that counts for a project folder.
+    pub fn choice(&self, folder: &Path) -> Option<&BotChoice> {
+        let wanted = normalized(folder);
+        self.projects
+            .iter()
+            .find(|(name, _)| normalized(Path::new(name)) == wanted)
+            .map(|(_, choice)| choice)
+            .or(self.default.as_ref())
+    }
+
+    /// Sets or removes the choice of one project folder.
+    pub fn set_folder(&mut self, folder: &Path, choice: Option<BotChoice>) {
+        let wanted = normalized(folder);
+        self.projects
+            .retain(|name, _| normalized(Path::new(name)) != wanted);
+        if let Some(choice) = choice {
+            let name = folder.display().to_string().replace('\\', "/");
+            self.projects.insert(name, choice);
+        }
+    }
+
+    /// Where a bot is chosen.
+    pub fn users(&self, name: &str) -> Vec<String> {
+        self.default
+            .iter()
+            .filter(|choice| choice.bot == name)
+            .map(|_| "the default".to_string())
+            .chain(
+                self.projects
+                    .iter()
+                    .filter(|(_, choice)| choice.bot == name)
+                    .map(|(folder, _)| folder.clone()),
+            )
+            .collect()
     }
 }
 
@@ -291,7 +443,7 @@ fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
             );
         }
     }
-    let found = if let Some(key) = ["agents", "session"]
+    let found = if let Some(key) = ["agents", "session", "bots"]
         .iter()
         .find(|key| table.contains_key(**key))
     {
@@ -370,6 +522,39 @@ mod tests {
         assert_eq!(read.session.for_folder(&one), Permissions::Skip);
         session.set_folder(&one, None);
         assert_eq!(session.for_folder(&one), Permissions::Auto);
+    }
+
+    #[test]
+    fn the_bot_of_a_project_goes_over_the_default_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (one, two) = (root.path().join("one"), root.path().join("two"));
+        let choose = |bot: &str| BotChoice {
+            bot: bot.into(),
+            channel: None,
+            storage: None,
+        };
+        let mut bots = BotsConfig {
+            default: Some(choose("shared")),
+            ..Default::default()
+        };
+        bots.set_folder(&one, Some(choose(NO_BOT)));
+        assert_eq!(bots.choice(&one).unwrap().bot, NO_BOT);
+        assert_eq!(bots.choice(&two).unwrap().bot, "shared");
+        let config = Config {
+            bots: bots.clone(),
+            ..Default::default()
+        };
+        let read: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(read.bots.choice(&one).unwrap().bot, NO_BOT);
+        bots.set_folder(&one, None);
+        assert_eq!(bots.choice(&one).unwrap().bot, "shared");
+        assert_eq!(bots.users("shared"), ["the default"]);
+    }
+
+    #[test]
+    fn a_project_file_cannot_set_or_choose_a_bot() {
+        let table = "[bots.default]\nbot = \"mine\"\n".parse().unwrap();
+        assert!(refuse_user_only(Path::new("config.toml"), &table).is_err());
     }
 
     #[test]

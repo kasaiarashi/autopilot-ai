@@ -28,6 +28,12 @@ fn main() {
         return;
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // `doctor` asks each agent for its version, and this program is the fake agent. Without an answer it
+    // would run all the tests again, and each of those once more.
+    if arguments.last().is_some_and(|a| a == "--version") {
+        println!("fake 1.0");
+        return;
+    }
     if arguments
         .first()
         .is_some_and(|a| a.starts_with("Read the file "))
@@ -77,6 +83,10 @@ fn main() {
             sessions_cannot_control_workers,
         ),
         ("notes_reach_the_webhook", notes_reach_the_webhook),
+        (
+            "notes_go_through_the_shared_or_the_projects_own_bot",
+            notes_go_through_the_shared_or_the_projects_own_bot,
+        ),
         (
             "each_task_runs_with_its_own_agent",
             each_task_runs_with_its_own_agent,
@@ -274,6 +284,10 @@ fn fake_agent(arguments: &[String]) -> i32 {
     append(&home.join("calls"), &format!("{name} {task} {behaviour}"));
     let temp = std::env::var("AUTOPILOT_TEMP").unwrap();
     assert!(prompt.contains(&temp), "the prompt names the temp folder");
+    assert!(
+        !std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("AUTOPILOT_BOT_")),
+        "a session got the secret of a bot"
+    );
     // The system's temporary folder is the same one.
     let system = std::env::temp_dir().display().to_string();
     assert_eq!(system.trim_end_matches(['/', '\\']), temp);
@@ -1270,6 +1284,11 @@ fn sessions_cannot_control_workers() {
 
 /// A web server that keeps every request: its first line, headers and body.
 fn web_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    web_server_answering("")
+}
+
+/// Keeps each request, and answers all of them with `answer`.
+fn web_server_answering(answer: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let received = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1295,8 +1314,10 @@ fn web_server() -> (String, Arc<Mutex<Vec<String>>>) {
             reader.read_exact(&mut body).unwrap();
             request.push_str(&String::from_utf8(body).unwrap());
             sink.lock().unwrap().push(request);
-            let _ = reader.get_mut().write_all(
-                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
             );
         }
     });
@@ -1320,6 +1341,288 @@ fn notes_reach_the_webhook() {
         assert!(!text.contains("secret-token"), "{}", entry.display());
     }
     assert!(!rig.ok(&["config", "show"]).contains("secret-token"));
+}
+
+fn notes_go_through_the_shared_or_the_projects_own_bot() {
+    // Both services get what they need from one answer.
+    let (address, received) = web_server_answering("{\"ok\":true,\"access_token\":\"minted\"}");
+    let mut rig = Rig::new();
+    rig.environment
+        .push(("AUTOPILOT_BOT_SLACK", "slack-secret".into()));
+    let mut add = rig.command(&[
+        "bot",
+        "add",
+        "company",
+        "--type",
+        "teams",
+        "--tenant",
+        "contoso",
+        "--app-id",
+        "app-1",
+        "--channel",
+        "19:shared@thread.tacv2",
+        "--service-url",
+        &address,
+        "--login-url",
+        &address,
+    ]);
+    let mut child = add.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"teams-secret\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    rig.ok(&[
+        "bot",
+        "add",
+        "chat",
+        "--type",
+        "slack",
+        "--secret-env",
+        "AUTOPILOT_BOT_SLACK",
+        "--service-url",
+        &address,
+    ]);
+    rig.ok(&["bot", "use", "company"]);
+    // The Slack bot has no channel of its own, so a choice of it must name one.
+    assert!(!rig.autopilot(&["bot", "use", "chat"]).status.success());
+    rig.ok(&["bot", "use", "chat", "--channel", "C123", "--project"]);
+    let take = || std::mem::take(&mut *received.lock().unwrap()).join("\n");
+
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let notes = take();
+    for part in [
+        "/chat.postMessage",
+        "Bearer slack-secret",
+        "C123",
+        "completed",
+    ] {
+        assert!(notes.contains(part), "no '{part}' in {notes}");
+    }
+    assert!(!notes.contains("19:shared"), "{notes}");
+
+    // Without its own choice, the project shares the default bot.
+    rig.ok(&["bot", "unset", "--project"]);
+    rig.ok(&["notify", "test"]);
+    let notes = take();
+    for part in [
+        "/contoso/oauth2/v2.0/token",
+        "client_secret=teams-secret",
+        "POST /v3/conversations HTTP",
+        "\"channel\":{\"id\":\"19:shared@thread.tacv2\"}",
+        "\"tenantId\":\"contoso\"",
+        "\"id\":\"28:app-1\"",
+        "Bearer minted",
+    ] {
+        assert!(notes.contains(part), "no '{part}' in {notes}");
+    }
+
+    // The same bot, in the project's own channel.
+    rig.ok(&[
+        "bot",
+        "use",
+        "company",
+        "--channel",
+        "19:own@thread.tacv2",
+        "--project",
+    ]);
+    rig.ok(&["notify", "test"]);
+    assert!(take().contains("\"channel\":{\"id\":\"19:own@thread.tacv2\"}"));
+    assert!(rig.ok(&["doctor"]).contains("notes go to Teams bot"));
+
+    rig.ok(&["bot", "use", "none", "--project"]);
+    assert!(!rig.autopilot(&["notify", "test"]).status.success());
+    assert_eq!(take(), "");
+
+    // A secret can come from the output of a command, which is run where the worker runs.
+    rig.ok(&[
+        "bot",
+        "add",
+        "vault",
+        "--type",
+        "teams",
+        "--tenant",
+        "contoso",
+        "--app-id",
+        "app-3",
+        "--channel",
+        "19:vault@thread.tacv2",
+        "--secret-command",
+        "echo command-secret",
+        "--service-url",
+        &address,
+        "--login-url",
+        &address,
+        "--storage-account",
+        "acct",
+        "--storage-container",
+        "screens",
+        "--storage-key-command",
+        "echo dGVzdCBrZXk=",
+        "--storage-url",
+        &address,
+    ]);
+    rig.ok(&["bot", "use", "vault", "--project"]);
+    take();
+    fs::write(rig.project.join("vault.png"), "a picture").unwrap();
+    rig.ok(&["notify", "test", "--picture", "vault.png"]);
+    let notes = take();
+    assert!(notes.contains("client_secret=command-secret"), "{notes}");
+    assert!(notes.contains("PUT /screens/"), "{notes}");
+    assert!(rig.ok(&["bot", "list"]).contains("secret from a command"));
+    // A command that fails says so, and shows nothing that it printed.
+    rig.ok(&[
+        "bot",
+        "add",
+        "broken",
+        "--type",
+        "teams",
+        "--tenant",
+        "contoso",
+        "--app-id",
+        "app-4",
+        "--channel",
+        "19:broken@thread.tacv2",
+        "--secret-command",
+        "echo shown-by-mistake && exit 7",
+    ]);
+    rig.ok(&["bot", "use", "broken", "--project"]);
+    let failed = rig.autopilot(&["notify", "test"]);
+    let said = String::from_utf8_lossy(&failed.stdout).into_owned()
+        + &String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && said.contains("exit code 7"),
+        "{said}"
+    );
+    assert!(!said.contains("shown-by-mistake"), "{said}");
+    rig.ok(&["bot", "unset", "--project"]);
+
+    // Pictures go to the bot's container, and the card shows them.
+    assert!(rig.ok(&["bot", "list"]).contains("company: Teams"));
+    take();
+    rig.environment
+        .push(("AUTOPILOT_BOT_STORAGE", "dGVzdCBrZXk=".into()));
+    rig.ok(&[
+        "bot",
+        "add",
+        "shots",
+        "--type",
+        "teams",
+        "--tenant",
+        "contoso",
+        "--app-id",
+        "app-2",
+        "--channel",
+        "19:own@thread.tacv2",
+        "--secret-env",
+        "AUTOPILOT_BOT_SLACK",
+        "--service-url",
+        &address,
+        "--login-url",
+        &address,
+        "--storage-account",
+        "acct",
+        "--storage-container",
+        "screens",
+        "--storage-key-env",
+        "AUTOPILOT_BOT_STORAGE",
+        "--storage-url",
+        &address,
+    ]);
+    rig.ok(&["bot", "use", "shots", "--project"]);
+    fs::write(rig.project.join("shot.png"), "not really a picture").unwrap();
+    rig.ok(&["notify", "test", "--picture", "shot.png"]);
+    let notes = take();
+    for part in [
+        "PUT /screens/",
+        "x-ms-blob-type: BlockBlob",
+        "&sp=cw&",
+        "\"type\":\"Image\"",
+        "&sp=r&",
+    ] {
+        assert!(
+            notes.to_lowercase().contains(&part.to_lowercase()),
+            "no '{part}' in {notes}"
+        );
+    }
+    // A worker takes the pictures of the job's picture folder, each one once.
+    let job = rig.create(serde_json::json!({ "title": "Pictures" }));
+    let folder = job.load_job().unwrap().temp.join("pictures");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("proof.png"), "proof").unwrap();
+    rig.script(&["fake done", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let notes = take();
+    assert_eq!(notes.matches("PUT /screens/").count(), 1, "{notes}");
+    assert!(notes.contains("-proof.png?"), "{notes}");
+    // The same bot, with this project's own storage. Its key is asked for, and stays hidden.
+    take();
+    let mut choose = rig.command(&[
+        "bot",
+        "use",
+        "shots",
+        "--project",
+        "--storage-account",
+        "other",
+        "--storage-container",
+        "own-screens",
+        "--storage-url",
+        &address,
+    ]);
+    let mut child = choose.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"b3duIGtleQ==\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    rig.ok(&["notify", "test", "--picture", "shot.png"]);
+    let notes = take();
+    assert!(notes.contains("PUT /own-screens/"), "{notes}");
+    assert!(!notes.contains("PUT /screens/"), "{notes}");
+    assert!(!rig.ok(&["config", "show"]).contains("b3duIGtleQ"));
+    assert!(
+        rig.ok(&["bot", "list"])
+            .contains("pictures in other/own-screens")
+    );
+
+    rig.ok(&["bot", "use", "company", "--project"]);
+    let refused = rig.autopilot(&["notify", "test", "--picture", "shot.png"]);
+    assert!(!refused.status.success(), "the bot has no storage");
+    rig.ok(&["bot", "use", "none", "--project"]);
+
+    rig.ok(&["bot", "teams-app", "company", "--out", "app.zip"]);
+    let app = fs::read(rig.project.join("app.zip")).unwrap();
+    assert!(app.starts_with(b"PK"));
+    assert!(!String::from_utf8_lossy(&app).contains("teams-secret"));
+    // An app file that is there stays, and a Slack bot has none.
+    let again = ["bot", "teams-app", "company", "--out", "app.zip"];
+    assert!(!rig.autopilot(&again).status.success());
+    assert!(
+        !rig.autopilot(&["bot", "teams-app", "chat"])
+            .status
+            .success()
+    );
+
+    // A bot that is chosen somewhere stays.
+    assert!(
+        !rig.autopilot(&["bot", "remove", "company"])
+            .status
+            .success()
+    );
+    for entry in walk(job.root()) {
+        let text = String::from_utf8_lossy(&fs::read(&entry).unwrap()).into_owned();
+        for secret in ["teams-secret", "slack-secret", "minted"] {
+            assert!(!text.contains(secret), "{}", entry.display());
+        }
+    }
+    let shown = rig.ok(&["config", "show"]) + &rig.ok(&["bot", "list"]);
+    assert!(!shown.contains("teams-secret"), "{shown}");
 }
 
 fn each_task_runs_with_its_own_agent() {

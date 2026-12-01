@@ -9,7 +9,10 @@ mod policy;
 mod project;
 mod queue;
 
-pub use config::{CleanupConfig, Config, NotifyConfig, Permissions, SessionConfig, WorkerTiming};
+pub use config::{
+    BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CleanupConfig, Config, NO_BOT,
+    NotifyConfig, Permissions, SessionConfig, Storage, WorkerTiming,
+};
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,
     Rule, RuleFile, RunningSession, Standing, Worktree,

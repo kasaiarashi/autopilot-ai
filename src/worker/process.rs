@@ -131,6 +131,13 @@ pub fn spawn_with_input(
     for name in PARENT_SESSION_VARIABLES.iter().chain(&SECRET_VARIABLES) {
         command.env_remove(name);
     }
+    // Nor for the secrets of the bots, whose names the user chooses.
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with(crate::store::BOT_VARIABLES) {
+            command.env_remove(name);
+        }
+    }
     command.envs(environment.iter().map(|(key, value)| (key, value)));
     // Some programs, p4 among them, take the working directory from this variable. A value that a shell
     // left behind would point them at the wrong folder.

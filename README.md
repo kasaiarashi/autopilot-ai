@@ -32,6 +32,17 @@ autopilot doctor
 
 You need at least one supported agent CLI, installed and signed in.
 
+## Update
+
+```sh
+autopilot update --check   # is there a newer release?
+autopilot update           # install the latest one
+```
+
+Nothing is replaced unless the download matches its checksum, reports the version asked for, and **can read your settings** (run it in your project folder, so that the project's settings are checked too). `--version v0.2.1` picks a release; `--force` installs the same or an older one. Installed skills are renewed. A worker that is running keeps the old version until it restarts, so between tasks run `autopilot pause`, wait for it to end, then `autopilot resume`. `AUTOPILOT_RELEASES` names a mirror (`https` only).
+
+Version 0.2.0 has no `update` command: run the installer above once to get a version that has it.
+
 ## Supported agents
 
 | Name | CLI | Run the skill with | State |
@@ -239,8 +250,10 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | Command | Purpose |
 |---|---|
 | `autopilot init` | Create `.autopilot/` in a project. |
+| `autopilot update [--check]` | Install the latest release, or only look for one. |
 | `autopilot job create --from plan.json [--start] [--worktree]` | Create a job. `autopilot schema` prints an example plan. |
-| `autopilot status [--all] [--watch]` | How far the job is. |
+| `autopilot status [--all] [--watch]` | How far the job is. Tasks are shown in separate sections: being delivered, open in the order they run, blocked, and done with the newest first. A long section shows its first few. |
+| `autopilot status --open` / `--blocked` / `--done` | One section in full (they can be combined). |
 | `autopilot watch [--task T2]` / `logs [-f]` | The agents' output / the worker log. |
 | `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
 | `autopilot stop [--all]` | End the worker and its sessions now. |

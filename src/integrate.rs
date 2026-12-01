@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const SKILL: &str = include_str!("../templates/skill.md");
 /// Marks a file as ours. A file without it is the user's and is not touched without `--force`.
-const MARKER: &str = "managed-by: autopilot-ai";
+pub const MARKER: &str = "managed-by: autopilot-ai";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {

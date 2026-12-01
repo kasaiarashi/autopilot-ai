@@ -163,57 +163,7 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
         }
     }
 
-    say!("\n  {}", paint(HEADING, "TASKS"));
-    let id_width = tasks
-        .iter()
-        .map(|t| t.id.chars().count())
-        .max()
-        .unwrap_or(0);
-    let title_width = width.saturating_sub(52).clamp(20, 60);
-    for task in &tasks {
-        let (icon, style) = ui::task_style(task.status);
-        let who = if !task.ran_by.is_empty() {
-            task.ran_by.clone()
-        } else {
-            match (&task.agent, &task.model) {
-                (Some(agent), Some(model)) => format!("{agent}/{model}"),
-                (Some(agent), None) => agent.clone(),
-                (None, Some(model)) => format!("(job)/{model}"),
-                (None, None) => "-".to_string(),
-            }
-        };
-        let lane = if task.lane.is_empty() {
-            "main"
-        } else {
-            &task.lane
-        };
-        let mut extra = Vec::new();
-        if let Some(number) = task.changelist {
-            extra.push(format!("CL {number}"));
-        }
-        if task.seconds > 0 {
-            extra.push(ui::duration(task.seconds));
-        }
-        if task.attempts > 0 {
-            extra.push(format!("{} failed", task.attempts));
-        }
-        if task.status == Status::Open && !task.depends_on.is_empty() {
-            extra.push(format!("after {}", task.depends_on.join(",")));
-        }
-        say!(
-            "  {} {} {}  {}  {}  {}",
-            paint(style, icon),
-            paint(BOLD, ui::column(&task.id, id_width.max(4))),
-            ui::column(&task.title, title_width),
-            paint(CYAN, ui::column(&who, 16)),
-            paint(MAGENTA, ui::column(lane, 8)),
-            paint(DIM, extra.join(" · "))
-        );
-        if task.status == Status::Blocked {
-            say!("         {}", paint(RED, ui::clip(&task.result, width - 9)));
-        }
-    }
-
+    task_sections(&tasks, width, Sections::default());
     if !state.lanes.is_empty() {
         say!("\n  {}", paint(HEADING, "LANE WORKTREES"));
         for (lane, known) in &state.lanes {
@@ -246,6 +196,200 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
         "autopilot resume · autopilot logs"
     };
     say!("  {}", paint(DIM, hint));
+    Ok(())
+}
+
+/// The sections of the task list, and how many tasks each shows in the overview.
+const OPEN_SHOWN: usize = 10;
+const BLOCKED_SHOWN: usize = 5;
+const DONE_SHOWN: usize = 5;
+
+/// The sections that the user asked to see in full. None of them: the overview of all.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sections {
+    pub open: bool,
+    pub blocked: bool,
+    pub done: bool,
+}
+
+impl Sections {
+    pub fn any(self) -> bool {
+        self.open || self.blocked || self.done
+    }
+}
+
+/// The tasks by what they mean for the user, each group in its own order: open ones as they run,
+/// finished ones with the newest first.
+fn grouped(tasks: &[Task]) -> [Vec<&Task>; 4] {
+    let of = |wanted: &[Status]| -> Vec<&Task> {
+        tasks
+            .iter()
+            .filter(|task| wanted.contains(&task.status))
+            .collect()
+    };
+    let checking = of(&[Status::Reported, Status::Delivering]);
+    let mut open = of(&[Status::Open, Status::Active]);
+    open.sort_by_key(|task| (task.status != Status::Active, !task.priority));
+    let blocked = of(&[Status::Blocked]);
+    let mut done = of(&[Status::Done]);
+    done.reverse();
+    done.sort_by(|a, b| b.updated.cmp(&a.updated));
+    [checking, open, blocked, done]
+}
+
+fn task_sections(tasks: &[Task], width: usize, asked: Sections) {
+    let [checking, open, blocked, done] = grouped(tasks);
+    let widest = tasks.iter().map(|t| t.id.chars().count()).max();
+    let layout = Layout {
+        id_width: widest.unwrap_or(0).max(4),
+        width,
+        lanes: tasks.iter().any(|t| !t.lane.is_empty()),
+    };
+    let overview = !asked.any();
+    if overview {
+        layout.section("BEING CHECKED AND DELIVERED", &checking, usize::MAX, "");
+    }
+    for (title, group, wanted, shown, flag) in [
+        (
+            "OPEN, in the order they run",
+            &open,
+            asked.open,
+            OPEN_SHOWN,
+            "--open",
+        ),
+        (
+            "BLOCKED",
+            &blocked,
+            asked.blocked,
+            BLOCKED_SHOWN,
+            "--blocked",
+        ),
+        (
+            "DONE, newest first",
+            &done,
+            asked.done,
+            DONE_SHOWN,
+            "--done",
+        ),
+    ] {
+        if overview {
+            layout.section(title, group, shown, flag);
+        } else if wanted {
+            if group.is_empty() {
+                say!("\n  {}", paint(HEADING, format!("{title} (0)")));
+            }
+            layout.section(title, group, usize::MAX, flag);
+        }
+    }
+}
+
+struct Layout {
+    id_width: usize,
+    width: usize,
+    lanes: bool,
+}
+
+impl Layout {
+    /// A heading with the count, up to `shown` tasks, and where the rest can be seen. A section without
+    /// tasks is left out.
+    fn section(&self, title: &str, tasks: &[&Task], shown: usize, flag: &str) {
+        if tasks.is_empty() {
+            return;
+        }
+        let heading = format!("{title} ({})", tasks.len());
+        say!("\n  {}", paint(HEADING, heading));
+        let listed = &tasks[..tasks.len().min(shown)];
+        // A section whose tasks name no agent gives that space to the titles.
+        let who_width = listed
+            .iter()
+            .map(|task| agent_of(task))
+            .filter(|who| who != "-")
+            .map(|who| who.chars().count().min(AGENT_WIDTH))
+            .max()
+            .unwrap_or(0);
+        for task in listed {
+            self.line(task, who_width);
+        }
+        if tasks.len() > shown {
+            let more = format!("… {} more: autopilot status {flag}", tasks.len() - shown);
+            say!("    {}", paint(DIM, more));
+        }
+    }
+
+    fn line(&self, task: &Task, who_width: usize) {
+        let (icon, style) = ui::task_style(task.status);
+        let who = match who_width {
+            0 => String::new(),
+            width => ui::column(&agent_of(task), width) + "  ",
+        };
+        let lane = match task.lane.as_str() {
+            _ if !self.lanes => String::new(),
+            "" => ui::column("main", 8) + "  ",
+            lane => ui::column(lane, 8) + "  ",
+        };
+        let mut extra = Vec::new();
+        if let Some(number) = task.changelist {
+            extra.push(format!("CL {number}"));
+        }
+        if task.seconds > 0 {
+            extra.push(ui::duration(task.seconds));
+        }
+        if task.attempts > 0 {
+            extra.push(format!("{} failed", task.attempts));
+        }
+        if task.status == Status::Delivering {
+            extra.push("waits to be delivered".to_string());
+        }
+        if task.status == Status::Open && !task.depends_on.is_empty() {
+            extra.push(format!("after {}", task.depends_on.join(",")));
+        }
+        // A title that starts with the id does not say it twice.
+        let title = task
+            .title
+            .strip_prefix(&task.id)
+            .filter(|rest| rest.starts_with([' ', ':']))
+            .map_or(task.title.as_str(), |rest| {
+                rest.trim_start_matches([' ', ':'])
+            });
+        let title_width = self
+            .width
+            .saturating_sub(self.id_width + who_width + 28)
+            .clamp(24, 90);
+        say!(
+            "  {} {} {}  {}{}{}",
+            paint(style, icon),
+            paint(BOLD, ui::column(&task.id, self.id_width)),
+            ui::column(title, title_width),
+            paint(CYAN, who),
+            paint(MAGENTA, lane),
+            paint(DIM, extra.join(" · "))
+        );
+        if task.status == Status::Blocked {
+            let reason = ui::clip(&task.result, self.width.saturating_sub(9));
+            say!("         {}", paint(RED, reason));
+        }
+    }
+}
+
+const AGENT_WIDTH: usize = 16;
+
+/// Who ran a task, or who is to run it. `-`: the job's own agent.
+fn agent_of(task: &Task) -> String {
+    if !task.ran_by.is_empty() {
+        return task.ran_by.clone();
+    }
+    match (&task.agent, &task.model) {
+        (Some(agent), Some(model)) => format!("{agent}/{model}"),
+        (Some(agent), None) => agent.clone(),
+        (None, Some(model)) => format!("(job)/{model}"),
+        (None, None) => "-".to_string(),
+    }
+}
+
+/// Only the sections that were asked for, each in full.
+pub fn sections(dir: &JobDir, asked: Sections) -> Result<()> {
+    task_sections(&dir.queue().tasks()?, ui::width(), asked);
+    say!();
     Ok(())
 }
 

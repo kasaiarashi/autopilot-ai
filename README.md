@@ -261,9 +261,9 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot watch [--task T2]` / `logs [-f]` | The agents' output / the worker log. |
 | `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
 | `autopilot stop [--all]` | End the worker and its sessions now. |
-| `autopilot task order "also update the docs"` | Add work that runs next; the newest order first. `--id`, `--acceptance`, `--plan`. |
+| `autopilot task order "also update the docs"` | Add work that runs next; the newest order first. `--id`, `--acceptance`, `--plan`. `--after <id>` runs it right behind that task, when that is done, instead of before all open tasks. |
 | `autopilot p4 edit` / `add` / `delete` / `move` | For sessions of a Perforce job: open files in the task's changelist. |
-| `autopilot task list` / `add` / `set` / `reopen <id>` | Manage the queue. |
+| `autopilot task list` / `add` / `move` / `set` / `reopen <id>` | Manage the queue. See [The order of tasks](#the-order-of-tasks). |
 | `autopilot task import --from queue.json [--dry-run]` | Take over another loop's queue. The file holds `items` with `id`, `title`, `kind` (`implement`, `plan`, `command`), `status` (`open`, `active`, `done`, `parked`), `owner`, `acceptance`, `result` and `command` (its arguments, after `--command-prefix`). Ids stay. The active item runs first, then the owner's, then the others; parked ones become blocked. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
@@ -429,6 +429,34 @@ autopilot autostart --no-session          # only start the worker again
 - An entry made by an older version opens no session until you run `autostart` again.
 
 On macOS and Linux the entry keeps your `PATH` as it was, so that the agents are found; run `autostart` again after you install one elsewhere. `--status` asks the system, and warns when the entry runs another copy of autopilot.
+
+## The order of tasks
+
+The worker takes the active task first, then a priority task, then the first open task of the list. These
+commands change the list. They are the only way to change it: every change takes a lock, so they are safe
+beside the worker and the sessions, and `tasks.json` never needs a hand edit.
+
+```sh
+autopilot task add --title "..." --before T9          # right before T9
+autopilot task add --title "..." --after T4           # waits for T4 and stands right behind it
+autopilot task add --title "..." --after T4,T6        # waits for both, behind the later one
+autopilot task add --title "..." --priority           # runs before all other open tasks, as an order does
+autopilot task order "..." --after T4                 # right behind T4, when it is done, not before everything
+autopilot task move T9 --before T2                    # move an open task
+autopilot task move T9 --after T4
+```
+
+- A task without these options goes to the end. `--before` and `--priority` are for you, not for sessions.
+- A priority task does not take a place: it runs first. A task that is moved, or that has a place, runs when
+  its place comes, so a priority task that is moved loses its priority.
+- Refused, with nothing changed: a task that would stand before a task of its own lane that it waits for
+  (the lane would wait for ever), moving a task behind one that waits for it, and moving a task next to itself.
+- **While a worker runs:** the worker reads the queue each time it takes its next task, so a change counts
+  when the current session ends. A task that runs, or waits to be checked or delivered, is never moved. A
+  finished task cannot be moved: open it again first.
+- `autopilot task add --command "<shell command>"` makes a task that only runs the command. No agent session
+  starts. For example, a build after a task:
+  `autopilot task add --id SDK-BUILD --after T6 --command "cbt sdk build-all --no-publish" --title "SDK build"`.
 
 ## Priority (Windows)
 

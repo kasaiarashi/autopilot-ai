@@ -84,6 +84,10 @@ fn main() {
         ),
         ("notes_reach_the_webhook", notes_reach_the_webhook),
         (
+            "tasks_are_placed_moved_and_given_priority",
+            tasks_are_placed_moved_and_given_priority,
+        ),
+        (
             "notes_go_through_the_shared_or_the_projects_own_bot",
             notes_go_through_the_shared_or_the_projects_own_bot,
         ),
@@ -1341,6 +1345,92 @@ fn notes_reach_the_webhook() {
         assert!(!text.contains("secret-token"), "{}", entry.display());
     }
     assert!(!rig.ok(&["config", "show"]).contains("secret-token"));
+}
+
+/// The ids of `task list`, in the order of the queue.
+fn queue_order(rig: &Rig) -> Vec<String> {
+    rig.ok(&["task", "list"])
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+fn tasks_are_placed_moved_and_given_priority() {
+    let rig = Rig::new();
+    rig.create(serde_json::json!({
+        "tasks": [{ "title": "a" }, { "title": "b" }, { "title": "c" }]
+    }));
+    assert_eq!(queue_order(&rig), ["T1", "T2", "T3"]);
+    rig.ok(&[
+        "task", "add", "--id", "after1", "--title", "x", "--after", "T1",
+    ]);
+    rig.ok(&[
+        "task", "add", "--id", "before3", "--title", "y", "--before", "T3",
+    ]);
+    assert_eq!(queue_order(&rig), ["T1", "after1", "T2", "before3", "T3"]);
+    // An order behind a task takes its place, and does not jump the queue.
+    rig.ok(&["task", "order", "do it", "--id", "ord", "--after", "T2"]);
+    assert_eq!(
+        queue_order(&rig),
+        ["T1", "after1", "T2", "ord", "before3", "T3"]
+    );
+    rig.ok(&["task", "add", "--id", "first", "--title", "p", "--priority"]);
+    assert_eq!(queue_order(&rig)[0], "first");
+    // A move, and a priority task that is moved stands where it is put.
+    rig.ok(&["task", "move", "T3", "--before", "T1"]);
+    let said = rig.ok(&["task", "move", "first", "--after", "T3"]);
+    assert!(said.contains("priority"), "{said}");
+    assert_eq!(
+        queue_order(&rig),
+        ["T3", "first", "T1", "after1", "T2", "ord", "before3"]
+    );
+    // Refused, and nothing changed: after1 waits for T1; ord waits for T2.
+    for refused in [
+        vec!["task", "move", "T1", "--after", "after1"],
+        vec!["task", "move", "ord", "--before", "T2"],
+        vec!["task", "move", "T2", "--before", "T2"],
+        vec![
+            "task", "add", "--title", "z", "--before", "T3", "--after", "T2",
+        ],
+        vec![
+            "task",
+            "add",
+            "--title",
+            "z",
+            "--priority",
+            "--before",
+            "T3",
+        ],
+    ] {
+        assert!(!rig.autopilot(&refused).status.success(), "{refused:?}");
+    }
+    assert_eq!(queue_order(&rig).len(), 7, "nothing was added");
+    // A session may not give priority, or put a task before another, or move one.
+    for refused in [
+        vec!["task", "add", "--title", "z", "--priority"],
+        vec!["task", "add", "--title", "z", "--before", "T3"],
+        vec!["task", "move", "T3", "--after", "T1"],
+    ] {
+        let mut command = rig.command(&refused);
+        let output = command.env("AUTOPILOT_SESSION", "1").output().unwrap();
+        assert!(!output.status.success(), "{refused:?}");
+    }
+    // A command task takes a place like any other.
+    rig.ok(&[
+        "task",
+        "add",
+        "--id",
+        "build",
+        "--title",
+        "build",
+        "--after",
+        "T2",
+        "--command",
+        "exit 0",
+    ]);
+    let order = queue_order(&rig);
+    let at = |id: &str| order.iter().position(|t| t == id).unwrap();
+    assert_eq!(at("build"), at("T2") + 1, "{order:?}");
 }
 
 fn notes_go_through_the_shared_or_the_projects_own_bot() {

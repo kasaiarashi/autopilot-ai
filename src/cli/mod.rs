@@ -17,8 +17,8 @@ use crate::perforce::hook::{self, Reply};
 use crate::perforce::open::{Answer, State};
 use crate::say;
 use crate::store::{
-    self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Permissions, Project,
-    SharedLimits, Status, is_waiting, lane_name, normalized,
+    self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Permissions, Place,
+    Project, SharedLimits, Status, is_waiting, lane_name, normalized,
 };
 use crate::ui::{self, BOLD, CYAN, DIM, HEADING, paint};
 use crate::worker::{self, detach};
@@ -344,8 +344,25 @@ enum JobCommand {
 enum TaskCommand {
     /// List the tasks
     List(TaskJob),
-    /// Add a task at the end of the queue
+    /// Add a task at the end of the queue, or next to another task
     Add(AddArgs),
+    /// Move an open task to stand right before or behind another task
+    Move {
+        id: String,
+        /// Stand right before this task
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "after",
+            required_unless_present = "after"
+        )]
+        before: Option<String>,
+        /// Stand right behind this task
+        #[arg(long, value_name = "ID")]
+        after: Option<String>,
+        #[command(flatten)]
+        job: TaskJob,
+    },
     /// Add an order that runs before the other open tasks. The newest order runs first
     Order {
         /// What you want done
@@ -359,6 +376,9 @@ enum TaskCommand {
         /// Add a planning task
         #[arg(long)]
         plan: bool,
+        /// Run it right behind these tasks, and only when they are done, not before all open tasks
+        #[arg(long, value_delimiter = ',', value_name = "ID")]
+        after: Vec<String>,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -457,9 +477,15 @@ struct AddArgs {
     /// The lane. Lanes run at the same time (needs a job with a git worktree)
     #[arg(long)]
     lane: Option<String>,
-    /// Tasks that must be done first
-    #[arg(long, value_delimiter = ',')]
+    /// Tasks that must be done first. The task also goes right behind the last of them in the queue
+    #[arg(long, value_delimiter = ',', value_name = "ID")]
     after: Vec<String>,
+    /// Put the task right before this task, not at the end of the queue
+    #[arg(long, value_name = "ID")]
+    before: Option<String>,
+    /// Run it before all other open tasks, as an order does (not for sessions)
+    #[arg(long, conflicts_with_all = ["before", "after"])]
+    priority: bool,
     #[command(flatten)]
     job: TaskJob,
 }
@@ -1087,6 +1113,15 @@ fn own_task_only(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// After a change of the order of tasks, while a worker runs.
+fn say_if_running(dir: &JobDir) {
+    if dir.is_running() {
+        say!(
+            "  The worker runs now. It reads the queue each time it takes the next task, so this counts when its current session ends. A task that runs is not moved."
+        );
+    }
+}
+
 fn task(home: &Home, command: TaskCommand) -> Result<()> {
     let open = |job: TaskJob| -> Result<(JobDir, store::Queue)> {
         let dir = resolve_job(home, job.job)?;
@@ -1132,27 +1167,76 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             if let Some(agent) = &args.agent {
                 agents::find(&job_config(home, &dir.load_job()?)?, agent)?;
             }
-            let task = queue.add(NewTask {
-                id: args.id,
-                title: args.title,
-                kind,
-                details: args.details,
-                acceptance: args.acceptance,
-                verify: args.verify,
-                command: args.command,
-                agent: args.agent,
-                model: args.model,
-                lane,
-                depends_on: args.after,
-                ..Default::default()
-            })?;
-            say!("{}", ui::ok(format!("Added task {}.", task.id)));
+            // The user decides what jumps the queue or goes before another task, not a session.
+            if (args.priority || args.before.is_some())
+                && std::env::var_os("AUTOPILOT_SESSION").is_some()
+            {
+                bail!("a worker session cannot give priority or put a task before another");
+            }
+            let place = match (&args.before, args.after.is_empty()) {
+                (Some(id), _) => Place::Before(id.clone()),
+                (None, false) => Place::After(args.after.clone()),
+                (None, true) => Place::Usual,
+            };
+            let placed = place != Place::Usual || args.priority;
+            let task = queue.add_placed(
+                NewTask {
+                    id: args.id,
+                    title: args.title,
+                    kind,
+                    details: args.details,
+                    acceptance: args.acceptance,
+                    verify: args.verify,
+                    command: args.command,
+                    agent: args.agent,
+                    model: args.model,
+                    lane,
+                    depends_on: args.after,
+                    priority: args.priority,
+                },
+                place.clone(),
+            )?;
+            let said = match &place {
+                Place::Before(id) => format!(" It stands right before {id}."),
+                Place::After(ids) => format!(" It stands right behind {}.", ids.join(", ")),
+                Place::Usual if args.priority => " It runs before all other open tasks.".into(),
+                Place::Usual => String::new(),
+            };
+            say!("{}", ui::ok(format!("Added task {}.{said}", task.id)));
+            if placed {
+                say_if_running(&dir);
+            }
+        }
+        TaskCommand::Move {
+            id,
+            before,
+            after,
+            job,
+        } => {
+            refuse_inside_session("move tasks")?;
+            let (dir, queue) = open(job)?;
+            let (place, said) = match (before, after) {
+                (Some(other), _) => (Place::Before(other.clone()), format!("before {other}")),
+                (None, Some(other)) => {
+                    (Place::After(vec![other.clone()]), format!("behind {other}"))
+                }
+                (None, None) => bail!("give --before or --after"),
+            };
+            let moved = queue.move_task(&id, place)?;
+            say!("{}", ui::ok(format!("Moved task {id} right {said}.")));
+            if moved.was_priority {
+                say!(
+                    "  It was a priority task. It does not jump the queue any more: where it stands decides."
+                );
+            }
+            say_if_running(&dir);
         }
         TaskCommand::Order {
             text,
             id,
             acceptance,
             plan,
+            after,
             job,
         } => {
             refuse_inside_session("give orders")?;
@@ -1163,22 +1247,46 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 .chars()
                 .take(100)
                 .collect();
-            let task = open(job)?.1.add(NewTask {
-                id,
-                title,
-                details: text,
-                acceptance,
-                kind: if plan { Kind::Plan } else { Kind::Work },
-                priority: true,
-                ..Default::default()
-            })?;
-            say!(
-                "{}",
-                ui::ok(format!(
-                    "Added order {}. It runs after the current task of the main lane.",
-                    task.id
-                ))
-            );
+            let (dir, queue) = open(job)?;
+            // Behind a task, an order waits for it and takes its place in the list, so it does not
+            // jump the queue.
+            let place = if after.is_empty() {
+                Place::Usual
+            } else {
+                Place::After(after.clone())
+            };
+            let task = queue.add_placed(
+                NewTask {
+                    id,
+                    title,
+                    details: text,
+                    acceptance,
+                    kind: if plan { Kind::Plan } else { Kind::Work },
+                    priority: after.is_empty(),
+                    depends_on: after.clone(),
+                    ..Default::default()
+                },
+                place,
+            )?;
+            if after.is_empty() {
+                say!(
+                    "{}",
+                    ui::ok(format!(
+                        "Added order {}. It runs after the current task of the main lane.",
+                        task.id
+                    ))
+                );
+            } else {
+                say!(
+                    "{}",
+                    ui::ok(format!(
+                        "Added order {}. It runs right behind {}, when that is done.",
+                        task.id,
+                        after.join(", ")
+                    ))
+                );
+            }
+            say_if_running(&dir);
         }
         TaskCommand::Import {
             from,

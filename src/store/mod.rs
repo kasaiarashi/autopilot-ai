@@ -22,7 +22,7 @@ pub use policy::{
     BeforeSubmit, PerforcePolicy, Policy, PolicyHooks, ReviewGate, require_trust, trust,
 };
 pub use project::{DATA_FOLDER, Project};
-pub use queue::{Kind, NewTask, Queue, Status, Task, is_waiting, lane_name, ready};
+pub use queue::{Kind, Moved, NewTask, Place, Queue, Status, Task, is_waiting, lane_name, ready};
 
 use anyhow::{Context, Result, bail};
 use fs4::FileExt;

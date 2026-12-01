@@ -88,6 +88,25 @@ pub struct Task {
     pub updated: String,
 }
 
+/// Where a new task goes in the list of the queue. The worker takes tasks in the order of the list, except
+/// that a priority task goes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// At the end. A priority task goes to the front, as an order does.
+    Usual,
+    /// Right before this task.
+    Before(String),
+    /// Right behind the last of these tasks in the list.
+    After(Vec<String>),
+}
+
+/// What `move_task` did besides the move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// The task was a priority task. Where it stands now decides when it runs.
+    pub was_priority: bool,
+}
+
 /// The fields a caller gives for a new task.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -154,6 +173,81 @@ impl Queue {
             }
             check_lane_order(tasks)?;
             Ok(added)
+        })
+    }
+
+    /// Adds a task at a place of the list. A task with a place is not a priority task: where it stands
+    /// decides when it runs. Nothing is added when a dependency would stand behind the task.
+    pub fn add_placed(&self, new: NewTask, place: Place) -> Result<Task> {
+        if place != Place::Usual && new.priority {
+            bail!(
+                "a priority task runs before all other open tasks: it takes no place in the queue"
+            );
+        }
+        self.mutate(|tasks| {
+            let task = build(tasks, new)?;
+            let at = match &place {
+                Place::Usual if task.priority => 0,
+                Place::Usual => tasks.len(),
+                Place::Before(id) => position(tasks, id)?,
+                Place::After(ids) => {
+                    let mut last = 0;
+                    for id in ids {
+                        last = last.max(position(tasks, id)?);
+                    }
+                    last + 1
+                }
+            };
+            tasks.insert(at, task.clone());
+            check_ahead(tasks, &task.id)?;
+            check_lane_order(tasks)?;
+            Ok(task)
+        })
+    }
+
+    /// Moves an open task to stand right before or behind another task. A task that runs, or that waits
+    /// to be checked or delivered, stays where it is.
+    pub fn move_task(&self, id: &str, to: Place) -> Result<Moved> {
+        self.mutate(|tasks| {
+            let from = position(tasks, id)?;
+            match tasks[from].status {
+                Status::Open => {}
+                Status::Active | Status::Reported | Status::Delivering => bail!(
+                    "task '{}' is running or waits to be checked or delivered: it stays where it is",
+                    tasks[from].id
+                ),
+                Status::Done | Status::Blocked => bail!(
+                    "task '{}' is finished. Open it again first (`task reopen`) to run it again",
+                    tasks[from].id
+                ),
+            }
+            let mut task = tasks.remove(from);
+            let anchor = |tasks: &[Task], other: &str| -> Result<usize> {
+                if other.eq_ignore_ascii_case(&task.id) {
+                    bail!("a task cannot be moved next to itself");
+                }
+                position(tasks, other)
+            };
+            let at = match &to {
+                Place::Before(other) => anchor(tasks, other)?,
+                Place::After(others) => {
+                    let mut last = 0;
+                    for other in others {
+                        last = last.max(anchor(tasks, other)?);
+                    }
+                    last + 1
+                }
+                Place::Usual => bail!("give the task to move it next to"),
+            };
+            let moved = Moved {
+                was_priority: task.priority,
+            };
+            task.priority = false;
+            task.updated = now();
+            let id = task.id.clone();
+            tasks.insert(at, task);
+            check_ahead(tasks, &id)?;
+            Ok(moved)
         })
     }
 
@@ -229,6 +323,47 @@ impl Queue {
         write_json(&self.path, &file)?;
         Ok(value)
     }
+}
+
+/// Where a task stands in the list.
+fn position(tasks: &[Task], id: &str) -> Result<usize> {
+    tasks
+        .iter()
+        .position(|task| task.id.eq_ignore_ascii_case(id.trim()))
+        .with_context(|| format!("task '{id}' not found"))
+}
+
+/// A lane waits for its next task and does not skip it. So a task that waits for another task of its lane
+/// must stand behind it, or the lane would wait for ever. Checks the task at `id` in both directions:
+/// what it waits for, and what waits for it.
+fn check_ahead(tasks: &[Task], id: &str) -> Result<()> {
+    let me = position(tasks, id)?;
+    let task = &tasks[me];
+    let same_lane = |other: &Task| other.lane == task.lane && is_waiting(other);
+    for needed in &task.depends_on {
+        let at = position(tasks, needed)?;
+        if at > me && same_lane(&tasks[at]) {
+            bail!(
+                "task '{}' waits for '{}', which would stand behind it in the queue. Put it behind '{}', or drop what it waits for",
+                task.id,
+                tasks[at].id,
+                tasks[at].id
+            );
+        }
+    }
+    if is_waiting(task) {
+        for other in tasks[..me].iter().filter(|other| same_lane(other)) {
+            if other.depends_on.iter().any(|d| d.eq_ignore_ascii_case(id)) {
+                bail!(
+                    "task '{}' waits for '{}', so '{}' cannot go behind it",
+                    other.id,
+                    task.id,
+                    task.id
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The main lane has an empty name. "main" means the same.
@@ -538,6 +673,139 @@ mod tests {
         };
         assert!(queue.add_all(vec![first, again]).is_err());
         assert!(queue.tasks().unwrap().is_empty());
+    }
+
+    fn order_of(queue: &Queue) -> Vec<String> {
+        queue.tasks().unwrap().into_iter().map(|t| t.id).collect()
+    }
+
+    fn three() -> (tempfile::TempDir, Queue) {
+        let (dir, queue) = queue();
+        for title in ["one", "two", "three"] {
+            queue.add(named(title)).unwrap();
+        }
+        (dir, queue)
+    }
+
+    #[test]
+    fn a_task_goes_right_before_or_behind_another() {
+        let (_dir, queue) = three();
+        let after = NewTask {
+            id: Some("x".into()),
+            depends_on: vec!["T1".into()],
+            ..named("behind one")
+        };
+        queue
+            .add_placed(after, Place::After(vec!["T1".into()]))
+            .unwrap();
+        let before = NewTask {
+            id: Some("y".into()),
+            ..named("before three")
+        };
+        queue
+            .add_placed(before, Place::Before("t3".into()))
+            .unwrap();
+        assert_eq!(order_of(&queue), ["T1", "x", "T2", "y", "T3"]);
+        assert_eq!(queue.get("x").unwrap().depends_on, ["T1"]);
+        assert!(queue.get("y").unwrap().depends_on.is_empty());
+        // Behind the last of several: the lane has gone past the others already.
+        let both = NewTask {
+            id: Some("z".into()),
+            depends_on: vec!["T1".into(), "T3".into()],
+            ..named("behind one and three")
+        };
+        queue
+            .add_placed(both, Place::After(vec!["T1".into(), "T3".into()]))
+            .unwrap();
+        assert_eq!(order_of(&queue), ["T1", "x", "T2", "y", "T3", "z"]);
+    }
+
+    #[test]
+    fn a_place_that_would_make_a_lane_wait_for_ever_is_refused() {
+        let (_dir, queue) = three();
+        let blocked = NewTask {
+            depends_on: vec!["T3".into()],
+            ..named("waits for three")
+        };
+        // Before T2, but it waits for T3 that stands behind it.
+        let error = queue
+            .add_placed(blocked, Place::Before("T2".into()))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("behind it"), "{error:#}");
+        assert_eq!(order_of(&queue), ["T1", "T2", "T3"], "nothing was added");
+        let unknown = queue.add_placed(named("x"), Place::Before("nope".into()));
+        assert!(unknown.is_err());
+        let priority = NewTask {
+            priority: true,
+            ..named("p")
+        };
+        assert!(
+            queue
+                .add_placed(priority, Place::Before("T2".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn moving_a_task_changes_what_runs_next() {
+        let (_dir, queue) = three();
+        queue.move_task("T3", Place::Before("T1".into())).unwrap();
+        assert_eq!(order_of(&queue), ["T3", "T1", "T2"]);
+        assert_eq!(ready_ids(&queue, &[]), ["T3"]);
+        queue
+            .move_task("T3", Place::After(vec!["T2".into()]))
+            .unwrap();
+        assert_eq!(order_of(&queue), ["T1", "T2", "T3"]);
+        // A priority task that is moved stops being one: where it stands decides.
+        let order = NewTask {
+            priority: true,
+            ..named("order")
+        };
+        queue.add(order).unwrap();
+        assert_eq!(order_of(&queue)[0], "T4");
+        let moved = queue
+            .move_task("T4", Place::After(vec!["T2".into()]))
+            .unwrap();
+        assert!(moved.was_priority);
+        assert!(!queue.get("T4").unwrap().priority);
+        assert_eq!(order_of(&queue), ["T1", "T2", "T4", "T3"]);
+    }
+
+    #[test]
+    fn a_move_never_breaks_what_waits_for_what() {
+        let (_dir, queue) = queue();
+        queue.add(named("one")).unwrap();
+        let two = NewTask {
+            depends_on: vec!["T1".into()],
+            ..named("two waits for one")
+        };
+        queue.add(two).unwrap();
+        queue.add(named("three")).unwrap();
+        // Two before one: two would wait for ever.
+        assert!(queue.move_task("T2", Place::Before("T1".into())).is_err());
+        // One behind two: two waits for one, so one cannot go behind it.
+        assert!(
+            queue
+                .move_task("T1", Place::After(vec!["T2".into()]))
+                .is_err()
+        );
+        assert_eq!(order_of(&queue), ["T1", "T2", "T3"], "both stayed");
+        assert!(queue.move_task("T3", Place::Before("T3".into())).is_err());
+        // Only an open task moves.
+        queue.claim("T1").unwrap();
+        let error = queue
+            .move_task("T1", Place::After(vec!["T3".into()]))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("stays where it is"),
+            "{error:#}"
+        );
+        queue.finish("T1", Status::Done, "ok").unwrap();
+        assert!(
+            queue
+                .move_task("T1", Place::After(vec!["T3".into()]))
+                .is_err()
+        );
     }
 
     #[test]

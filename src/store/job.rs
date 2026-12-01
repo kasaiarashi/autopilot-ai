@@ -21,7 +21,7 @@ pub struct Job {
     pub worktree: Option<Worktree>,
     /// The folder for the sessions' temporary files.
     pub temp: PathBuf,
-    /// How the sessions deliver to Perforce.
+    /// How finished tasks are delivered to Perforce.
     #[serde(default)]
     pub perforce: Delivery,
     /// What happens to a task when its agent reaches a usage limit.
@@ -108,7 +108,7 @@ pub struct Worktree {
     pub keep: bool,
 }
 
-/// What a session does in Perforce with the files it changed.
+/// What autopilot does in Perforce with the files that a task changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
@@ -117,7 +117,7 @@ pub enum Delivery {
     Off,
     /// A numbered changelist per task, left pending for the user.
     Changelist,
-    /// A numbered changelist per task, submitted by the session once the work is verified.
+    /// A numbered changelist per task, submitted by the worker once the work is verified.
     Submit,
 }
 

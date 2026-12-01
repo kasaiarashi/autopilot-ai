@@ -36,7 +36,8 @@ pub struct CreateArgs {
     /// Work in a new git worktree and branch, not in the folder itself
     #[arg(long)]
     pub worktree: bool,
-    /// What sessions do in Perforce: off, changelist or submit. Default: submit in a Perforce workspace
+    /// What autopilot does with a finished task in Perforce: submit it, leave its changelist pending
+    /// (changelist), or off. Default: submit in a Perforce workspace
     #[arg(long, value_parser = delivery)]
     pub perforce: Option<Delivery>,
     /// Where the sessions keep temporary files. Default: .autopilot/temp in the project

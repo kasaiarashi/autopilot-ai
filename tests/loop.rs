@@ -3182,7 +3182,8 @@ fn the_system_starts_a_lost_worker_at_logon() {
     rig.script(&["fake slow"]);
     rig.ok(&["start", &id]);
     wait_until("the session", || !rig.calls().is_empty());
-    let enabled = rig.ok(&["autostart", &id]);
+    // A test must not open a real Claude Code session.
+    let enabled = rig.ok(&["autostart", &id, "--no-session"]);
     // Whatever happens below, the entry does not stay on the computer.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let said = status();

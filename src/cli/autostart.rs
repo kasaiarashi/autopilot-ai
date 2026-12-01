@@ -2,8 +2,9 @@
 //! that, and none needs an administrator: the user's `Run` registry key on Windows, a LaunchAgent on
 //! macOS and a systemd user service on Linux.
 
+use super::session;
 use crate::say;
-use crate::store::{Home, JobDir, JobStatus};
+use crate::store::{Home, JobDir, JobStatus, Permissions};
 use crate::ui;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -43,16 +44,37 @@ struct Entry<'a> {
     /// The folders that programs are searched in. macOS and Linux give a startup program very few, and
     /// the agents would not be found.
     path: &'a str,
+    /// The key of the Claude Code session that opens too.
+    session: Option<&'a str>,
+}
+
+impl Entry<'_> {
+    /// The words that the entry runs the program with.
+    fn arguments(&self) -> Vec<String> {
+        let mut words = vec![
+            "logon".to_string(),
+            self.job.to_string(),
+            "--home".to_string(),
+            self.home.display().to_string(),
+        ];
+        if let Some(key) = self.session {
+            words.extend(["--session".to_string(), key.to_string()]);
+        }
+        words
+    }
 }
 
 /// The command line of the `Run` entry.
 fn windows_line(entry: &Entry) -> Result<String> {
-    let line = format!(
+    let mut line = format!(
         "\"{}\" logon {} --home \"{}\"",
         entry.program.display(),
         entry.job,
         entry.home.display()
     );
+    if let Some(key) = entry.session {
+        line.push_str(&format!(" --session {key}"));
+    }
     if line.chars().count() > LONGEST {
         bail!("the startup entry is longer than {LONGEST} characters: use a shorter folder");
     }
@@ -69,16 +91,10 @@ fn unit_word(text: &str) -> String {
 }
 
 fn unit(entry: &Entry) -> String {
-    let command: Vec<String> = [
-        entry.program.display().to_string(),
-        "logon".into(),
-        entry.job.into(),
-        "--home".into(),
-        entry.home.display().to_string(),
-    ]
-    .iter()
-    .map(|word| unit_word(word).replace('$', "$$"))
-    .collect();
+    let command: Vec<String> = std::iter::once(entry.program.display().to_string())
+        .chain(entry.arguments())
+        .map(|word| unit_word(&word).replace('$', "$$"))
+        .collect();
     // `KillMode=process`: the worker that the command starts stays when the command ends.
     format!(
         "# Written by autopilot. `autopilot autostart --remove {job}` takes it away.\n\
@@ -103,16 +119,10 @@ fn label(job: &str) -> String {
 
 /// A LaunchAgent. `AbandonProcessGroup`: launchd leaves the worker alone when the command ends.
 fn property_list(entry: &Entry) -> String {
-    let arguments: String = [
-        entry.program.display().to_string(),
-        "logon".into(),
-        entry.job.into(),
-        "--home".into(),
-        entry.home.display().to_string(),
-    ]
-    .iter()
-    .map(|word| format!("    <string>{}</string>\n", xml(word)))
-    .collect();
+    let arguments: String = std::iter::once(entry.program.display().to_string())
+        .chain(entry.arguments())
+        .map(|word| format!("    <string>{}</string>\n", xml(&word)))
+        .collect();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -339,15 +349,45 @@ fn disabled_by_launchd(list: &str, label: &str) -> bool {
     })
 }
 
-pub fn autostart(home: &Home, job: &str, remove: bool) -> Result<()> {
+/// What to do about the Claude Code session of the project.
+pub struct Wanted {
+    /// An option names the session. Without one, a computer that cannot run it still gets the entry.
+    pub asked: bool,
+    pub name: Option<String>,
+    pub fresh: bool,
+    pub permissions: Option<Permissions>,
+    pub open: bool,
+}
+
+pub fn remove(job: &str) -> Result<()> {
+    if disable(system()?, job)? {
+        say!("{}", ui::ok(format!("Removed the startup entry of {job}.")));
+    } else {
+        say!("There is no startup entry for {job}.");
+    }
+    Ok(())
+}
+
+pub fn autostart(home: &Home, dir: &JobDir, wanted: Option<Wanted>) -> Result<()> {
     let system = system()?;
-    if remove {
-        if disable(system, job)? {
-            say!("{}", ui::ok(format!("Removed the startup entry of {job}.")));
-        } else {
-            say!("There is no startup entry for {job}.");
+    let job = dir.id.as_str();
+    let mut session = None;
+    if let Some(wanted) = wanted {
+        let folder = dir.load_job()?.project().to_path_buf();
+        match session::claude(home, &folder).and_then(|_| session::check_terminal()) {
+            Ok(()) => {
+                let (key, record) = session::prepare(
+                    home,
+                    &folder,
+                    wanted.name.as_deref(),
+                    wanted.fresh,
+                    wanted.permissions,
+                )?;
+                session = Some((key, record, wanted.open));
+            }
+            Err(error) if wanted.asked => return Err(error),
+            Err(error) => say!("{}", ui::warn(format!("No session at logon: {error:#}."))),
         }
-        return Ok(());
     }
     let program = std::env::current_exe()?;
     let path = std::env::var("PATH").unwrap_or_default();
@@ -358,6 +398,7 @@ pub fn autostart(home: &Home, job: &str, remove: bool) -> Result<()> {
             home: home.root(),
             job,
             path: &path,
+            session: session.as_ref().map(|(key, ..)| key.as_str()),
         },
     )?;
     say!(
@@ -366,6 +407,9 @@ pub fn autostart(home: &Home, job: &str, remove: bool) -> Result<()> {
             "At your next logon, the worker of {job} starts again if it was running then."
         ))
     );
+    if let Some((_, record, _)) = &session {
+        describe(home, record)?;
+    }
     say!("  entry: {place}");
     say!("  check it with: autopilot autostart --status {job}");
     if system != System::Windows {
@@ -378,11 +422,38 @@ pub fn autostart(home: &Home, job: &str, remove: bool) -> Result<()> {
             "  It runs when you log in. To start it when the computer starts, without a login: loginctl enable-linger"
         );
     }
+    if let Some((key, _, true)) = &session {
+        say!("{}", ui::ok(session::open(home, key)?));
+    }
+    Ok(())
+}
+
+/// Says which session opens at logon.
+fn describe(home: &Home, record: &session::Record) -> Result<()> {
+    say!(
+        "  It opens the Claude Code session \"{}\" with Remote Control, in {}",
+        record.name,
+        record.folder.display()
+    );
+    let from = match record.permissions {
+        Some(_) => "chosen with autostart",
+        None => "from your settings",
+    };
+    match record.permissions(home)? {
+        Permissions::Usual => say!("  Permissions: as your Claude Code settings say."),
+        Permissions::Auto => say!("  Permissions: auto mode, {from}."),
+        Permissions::Skip => say!(
+            "{}",
+            ui::warn(format!(
+                "  The session asks for no permission, {from}: whoever controls it can run any command here."
+            ))
+        ),
+    }
     Ok(())
 }
 
 /// Says whether a job starts at logon, and what would happen then.
-pub fn report(dir: &JobDir) -> Result<()> {
+pub fn report(home: &Home, dir: &JobDir) -> Result<()> {
     match startup(&dir.id)? {
         Startup::Off => {
             say!(
@@ -402,6 +473,11 @@ pub fn report(dir: &JobDir) -> Result<()> {
         Startup::On { place, entry } => {
             say!("{}", ui::ok(format!("Startup of {}: on.", dir.id)));
             say!("  entry: {place}");
+            let key = session::key(dir.load_job()?.project());
+            match session::load(home, &key)? {
+                Some(record) if entry.contains(&key) => describe(home, &record)?,
+                _ => say!("  It opens no Claude Code session."),
+            }
             let program = std::env::current_exe()?.display().to_string();
             let spelled = [
                 program.clone(),
@@ -455,6 +531,7 @@ mod tests {
             home: Path::new(home),
             job: "J-1",
             path: "/a b/bin:/usr/bin",
+            session: None,
         }
     }
 
@@ -466,6 +543,14 @@ mod tests {
             "\"C:\\Program Files\\a.exe\" logon J-1 --home \"C:\\a home\""
         );
         assert!(windows_line(&entry(&"x".repeat(300), "h")).is_err());
+        let with = Entry {
+            session: Some("app-0a1b2c"),
+            ..entry("a.exe", "h")
+        };
+        let line = windows_line(&with).unwrap();
+        assert!(line.ends_with(" --session app-0a1b2c"), "{line}");
+        assert!(unit(&with).contains("\"--session\" \"app-0a1b2c\""));
+        assert!(property_list(&with).contains("<string>app-0a1b2c</string>"));
     }
 
     #[test]

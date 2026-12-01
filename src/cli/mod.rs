@@ -3,6 +3,7 @@
 pub(crate) mod autostart;
 mod create;
 mod import;
+mod session;
 mod update;
 mod view;
 
@@ -15,8 +16,8 @@ use crate::perforce::hook::{self, Reply};
 use crate::perforce::open::{Answer, State};
 use crate::say;
 use crate::store::{
-    self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Project, SharedLimits,
-    Status, is_waiting, lane_name, normalized,
+    self, Config, Delivery, Home, Job, JobDir, JobStatus, Kind, NewTask, Permissions, Project,
+    SharedLimits, Status, is_waiting, lane_name, normalized,
 };
 use crate::ui::{self, BOLD, CYAN, DIM, HEADING, paint};
 use crate::worker::{self, detach};
@@ -105,6 +106,8 @@ enum Command {
         /// Only say whether the job starts at logon
         #[arg(long, conflicts_with = "remove")]
         status: bool,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     /// What the startup entry runs
     #[command(hide = true)]
@@ -118,7 +121,20 @@ enum Command {
         /// Set on the hidden process that does the waiting
         #[arg(long)]
         waiting: bool,
+        /// The Claude Code session to open
+        #[arg(long)]
+        session: Option<String>,
     },
+    /// What the terminal of a startup session runs
+    #[command(hide = true)]
+    OpenSession {
+        key: String,
+        #[arg(long)]
+        home: PathBuf,
+    },
+    /// Answers the hook of a startup session, which it reads from standard input
+    #[command(hide = true)]
+    NoteSession { file: PathBuf },
     /// Run a worker's processes at low CPU and GPU priority, or at normal priority again (Windows)
     Priority {
         /// low or normal
@@ -160,6 +176,30 @@ struct JobArg {
     /// The job id. Default: the newest job of the current folder
     #[arg(env = "AUTOPILOT_JOB")]
     job: Option<String>,
+}
+
+/// The Claude Code session that opens at logon, with Remote Control on.
+#[derive(Args)]
+struct SessionArgs {
+    /// The session's name. Default: the name it has, else a random one
+    #[arg(long = "session", value_name = "NAME", conflicts_with_all = ["remove", "status"])]
+    name: Option<String>,
+    /// Open no Claude Code session, only start the worker again
+    #[arg(long, conflicts_with_all = ["name", "new_session", "auto", "skip_permissions", "open", "remove", "status"])]
+    no_session: bool,
+    /// Give up the project's session and start another one
+    #[arg(long, conflicts_with_all = ["remove", "status"])]
+    new_session: bool,
+    /// Start the session in Claude Code's auto mode
+    #[arg(long, conflicts_with_all = ["remove", "status"])]
+    auto: bool,
+    /// The session asks for no permission. Whoever controls it can run any command on this computer.
+    /// Without this or --auto, the `session-permissions` setting decides
+    #[arg(long, conflicts_with_all = ["auto", "remove", "status"])]
+    skip_permissions: bool,
+    /// Open the session now too
+    #[arg(long, conflicts_with_all = ["remove", "status"])]
+    open: bool,
 }
 
 #[derive(Args)]
@@ -239,7 +279,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, perforce, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
+    /// fallback-agents, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -565,28 +605,49 @@ pub fn run() -> Result<()> {
             job,
             remove,
             status,
+            session,
         } => {
             if status {
-                return autostart::report(&resolve_job(&home, job.job)?);
+                return autostart::report(&home, &resolve_job(&home, job.job)?);
             }
             refuse_inside_session("change what starts at logon")?;
-            autostart::autostart(&home, &resolve_job(&home, job.job)?.id, remove)
+            let dir = resolve_job(&home, job.job)?;
+            if remove {
+                return autostart::remove(&dir.id);
+            }
+            let wanted = (!session.no_session).then(|| autostart::Wanted {
+                asked: session.name.is_some()
+                    || session.new_session
+                    || session.auto
+                    || session.skip_permissions
+                    || session.open,
+                name: session.name,
+                fresh: session.new_session,
+                permissions: match (session.skip_permissions, session.auto) {
+                    (true, _) => Some(Permissions::Skip),
+                    (false, true) => Some(Permissions::Auto),
+                    (false, false) => None,
+                },
+                open: session.open,
+            });
+            autostart::autostart(&home, &dir, wanted)
         }
         Command::Logon {
             job,
             home,
             now,
             waiting,
+            session: key,
         } => {
             if !now && !waiting {
                 // The window of the startup entry closes at once: a hidden process waits instead, so
                 // that nobody can end the wait by closing a window.
                 let folder = home.display().to_string();
-                detach::start(
-                    &std::env::current_exe()?,
-                    &["logon", &job, "--home", &folder, "--waiting"],
-                    &home,
-                )?;
+                let mut again = vec!["logon", &job, "--home", &folder, "--waiting"];
+                if let Some(key) = &key {
+                    again.extend(["--session", key]);
+                }
+                detach::start(&std::env::current_exe()?, &again, &home)?;
                 return Ok(());
             }
             // The worker that this starts reads its home from the environment, where a logon has none.
@@ -596,12 +657,21 @@ pub fn run() -> Result<()> {
             if !now {
                 autostart::wait_after_logon();
             }
-            let dir = home.open_job(&job)?;
-            if autostart::was_lost(&dir)? {
-                start(&home, &dir)?;
+            // The session opens whatever became of the job, which cleanup may have removed.
+            let opened = key.map(|key| session::open(&home, &key));
+            let started = home.open_job(&job).and_then(|dir| {
+                if autostart::was_lost(&dir)? {
+                    start(&home, &dir)?;
+                }
+                Ok(())
+            });
+            match opened {
+                Some(opened) => opened.map(|_| ()),
+                None => started,
             }
-            Ok(())
         }
+        Command::OpenSession { key, home } => session::run(&Home::new(home), &key),
+        Command::NoteSession { file } => session::note(&file),
         Command::Priority { level, job } => {
             refuse_inside_session("change the priority")?;
             if !crate::worker::priority::SUPPORTED {
@@ -1340,7 +1410,17 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
             (key, None, project)
         }
     };
-    let path = if in_project {
+    // The permissions of one project's session are kept in your own file: a project's file cannot set
+    // them.
+    let path = if key == "session-permissions" && in_project {
+        let mut config = Config::load(home)?;
+        let folder = current_project(home)?.folder().to_path_buf();
+        config
+            .session
+            .set_folder(&folder, permissions(value.as_deref())?);
+        config.save(home)?;
+        home.config_file()
+    } else if in_project {
         let project = current_project(home)?;
         if project.is_home(home) {
             bail!("this folder has no project settings of its own");
@@ -1359,6 +1439,16 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
     };
     say!("{}", ui::ok(format!("Saved {}.", path.display())));
     Ok(())
+}
+
+fn permissions(value: Option<&str>) -> Result<Option<Permissions>> {
+    Ok(match value {
+        None => None,
+        Some("usual") => Some(Permissions::Usual),
+        Some("auto") => Some(Permissions::Auto),
+        Some("skip") => Some(Permissions::Skip),
+        Some(_) => bail!("session-permissions is usual, auto or skip"),
+    })
 }
 
 fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()> {
@@ -1385,6 +1475,7 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
             config.notify.ntfy_url = value;
         }
         "ntfy-token" => config.notify.ntfy_token = value,
+        "session-permissions" => config.session.permissions = permissions(value.as_deref())?,
         "temp-dir" => config.temp_dir = value,
         "notify-command" => config.notify.command = value,
         "picture-dir" => config.notify.picture_dir = value,

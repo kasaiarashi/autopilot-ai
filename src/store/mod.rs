@@ -9,7 +9,7 @@ mod policy;
 mod project;
 mod queue;
 
-pub use config::{CleanupConfig, Config, NotifyConfig, WorkerTiming};
+pub use config::{CleanupConfig, Config, NotifyConfig, Permissions, SessionConfig, WorkerTiming};
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,
     Rule, RuleFile, RunningSession, Standing, Worktree,

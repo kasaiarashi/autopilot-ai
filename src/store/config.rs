@@ -1,4 +1,4 @@
-use super::{Delivery, Home, Policy, Project, write_atomic};
+use super::{Delivery, Home, Policy, Project, normalized, write_atomic};
 use crate::agents::AgentOverride;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,9 @@ pub struct Config {
     /// Where job and lane worktrees are made, instead of the autopilot home.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_dir: Option<String>,
+    /// The session that the startup entry opens. Only your own settings may set it.
+    #[serde(skip_serializing_if = "SessionConfig::is_empty")]
+    pub session: SessionConfig,
     pub notify: NotifyConfig,
     /// The safeguards. A project's own are used only after `autopilot trust`.
     pub policy: Policy,
@@ -48,6 +51,60 @@ pub struct Config {
     /// Changes to built-in agents, and user-defined agents.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
+}
+
+/// Which permissions a startup session asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    /// As the user's own Claude Code settings say.
+    #[default]
+    Usual,
+    /// Claude Code's auto mode, which checks each action itself and stops risky ones.
+    Auto,
+    /// None.
+    Skip,
+}
+
+/// The permissions of the startup sessions. Whoever controls a session without them can run any command
+/// on the computer, so the choice for one project is kept here too, not in the project's own file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionConfig {
+    /// For every project that has no entry of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Permissions>,
+    /// By project folder.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, Permissions>,
+}
+
+impl SessionConfig {
+    fn is_empty(&self) -> bool {
+        self.permissions.is_none() && self.projects.is_empty()
+    }
+
+    /// What the session of a project folder asks for.
+    pub fn for_folder(&self, folder: &Path) -> Permissions {
+        let wanted = normalized(folder);
+        self.projects
+            .iter()
+            .find(|(name, _)| normalized(Path::new(name)) == wanted)
+            .map(|(_, permissions)| *permissions)
+            .or(self.permissions)
+            .unwrap_or_default()
+    }
+
+    /// Sets or removes the choice for one project folder.
+    pub fn set_folder(&mut self, folder: &Path, permissions: Option<Permissions>) {
+        let wanted = normalized(folder);
+        self.projects
+            .retain(|name, _| normalized(Path::new(name)) != wanted);
+        if let Some(permissions) = permissions {
+            let name = folder.display().to_string().replace('\\', "/");
+            self.projects.insert(name, permissions);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,8 +291,11 @@ fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
             );
         }
     }
-    let found = if table.contains_key("agents") {
-        Some("agents".to_string())
+    let found = if let Some(key) = ["agents", "session"]
+        .iter()
+        .find(|key| table.contains_key(**key))
+    {
+        Some(key.to_string())
     } else {
         secret.map(|key| format!("notify.{key}"))
     };
@@ -286,4 +346,35 @@ fn invalid(path: &Path, text: &str, error: &toml::de::Error) -> anyhow::Error {
             .unwrap_or_default(),
         error.message()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_permissions_of_a_project_go_over_the_general_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let (one, two) = (root.path().join("one"), root.path().join("two"));
+        let mut session = SessionConfig::default();
+        assert_eq!(session.for_folder(&one), Permissions::Usual);
+        session.set_folder(&one, Some(Permissions::Skip));
+        session.permissions = Some(Permissions::Auto);
+        assert_eq!(session.for_folder(&one), Permissions::Skip);
+        assert_eq!(session.for_folder(&two), Permissions::Auto);
+        let config = Config {
+            session: session.clone(),
+            ..Default::default()
+        };
+        let read: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(read.session.for_folder(&one), Permissions::Skip);
+        session.set_folder(&one, None);
+        assert_eq!(session.for_folder(&one), Permissions::Auto);
+    }
+
+    #[test]
+    fn a_project_file_cannot_turn_permissions_off() {
+        let table = "[session]\npermissions = \"skip\"\n".parse().unwrap();
+        assert!(refuse_user_only(Path::new("config.toml"), &table).is_err());
+    }
 }

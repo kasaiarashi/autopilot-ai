@@ -333,7 +333,7 @@ Sessions are told to save proof pictures in `pictures` in the job's temp folder,
 ## Start at logon
 
 ```sh
-autopilot autostart [job]            # start the job's worker again at logon
+autopilot autostart [job]            # at logon: start the worker again and open a Claude Code session
 autopilot autostart --status [job]   # is it on?
 autopilot autostart --remove [job]
 ```
@@ -345,6 +345,33 @@ autopilot autostart --remove [job]
 | Windows | An entry in your own `Run` registry key | `--status` also sees an entry that you turned off in Task Manager (Startup apps) |
 | macOS | A LaunchAgent in `~/Library/LaunchAgents` | |
 | Linux | A systemd user service in `~/.config/systemd/user` | Needs systemd. It runs when you log in; `loginctl enable-linger` runs it when the computer starts |
+
+### A session for your phone
+
+At logon, the entry also opens an interactive Claude Code session in the project folder, with [Remote Control](https://code.claude.com/docs/en/remote-control) on, so that you can use it from your phone or the web. It opens whatever state the job is in.
+
+```sh
+autopilot autostart                       # a random name such as myapp-3f9a, kept from then on
+autopilot autostart --session myapp-main  # your own name
+autopilot autostart --open                # open it now too
+autopilot autostart --new-session         # give up the conversation and start another
+autopilot autostart --auto                # Claude Code's auto mode
+autopilot autostart --skip-permissions    # no permission checks at all
+autopilot autostart --no-session          # only start the worker again
+```
+
+- A project has **one session**. autopilot makes its id and name once, and **resumes it by the id**, so a session with a similar name cannot be taken for it. After `/clear` or `/resume` inside it, the conversation in use is the one resumed next time (a hook of the session notes it). Until you send a first message there is nothing to resume, so it starts empty with the same id.
+- A session that is open already is not opened twice.
+- Permissions are as your own Claude Code settings say, and you can answer its questions from your phone. `--auto` starts it in auto mode, where Claude Code checks each action itself and stops risky ones. `--skip-permissions` turns the checks off: **whoever controls the session can then run any command on your computer**.
+- To choose once, use the `session-permissions` setting: `usual`, `auto` or `skip`. With `--project` it counts for the current project only. Both are kept in **your own** config: a project's file cannot set them, as it can arrive with a repository. The setting is read each time the session opens. An option of `autostart` goes over it until you run `autostart` without one.
+
+  ```sh
+  autopilot config set session-permissions auto            # every project
+  autopilot config set session-permissions skip --project  # this project only
+  autopilot config unset session-permissions --project
+  ```
+- It needs Claude Code, signed in to an account that has Remote Control, and a project folder that you have trusted in it. On Windows it opens in Windows Terminal (or a console window), on macOS in Terminal, and on Linux in a detached tmux session (`tmux attach -t <name shown by --open>`), so Linux needs tmux. When Claude Code (or tmux) is not found, `autostart` warns and sets up the worker only.
+- An entry made by an older version opens no session until you run `autostart` again.
 
 On macOS and Linux the entry keeps your `PATH` as it was, so that the agents are found; run `autostart` again after you install one elsewhere. `--status` asks the system, and warns when the entry runs another copy of autopilot.
 
@@ -368,7 +395,7 @@ Sessions are told to put every temporary file in `temp/<job>/`, and it is also t
 
 `~/.autopilot/` (or `AUTOPILOT_HOME`) holds your own `config.toml`, the list of jobs created on this computer, usage limits, locks and git worktrees (`worktree-dir` moves those).
 
-The project's `config.toml` goes over yours. Because it can arrive with a repository, it **cannot define agents or set Teams, Slack or ntfy addresses**, and a job folder that is not on this computer's list is never run. To share the project settings: `git add -f .autopilot/config.toml`.
+The project's `config.toml` goes over yours. Because it can arrive with a repository, it **cannot define agents, set Teams, Slack or ntfy addresses, or choose the permissions of the startup session**, and a job folder that is not on this computer's list is never run. To share the project settings: `git add -f .autopilot/config.toml`.
 
 ### Cleanup
 

@@ -162,9 +162,12 @@ impl Running {
     ) -> Result<End> {
         let started = Instant::now();
         loop {
-            if let Some(status) = self.child.try_wait()? {
+            // The program itself, not its whole tree: the wrapper's own `try_wait` reports an end only
+            // when every process of the tree is gone, so a build server that stays would hold this up.
+            if let Some(status) = self.child.inner_mut().try_wait()? {
                 // Ends helpers that the program left behind (servers, watchers).
                 let _ = self.child.start_kill();
+                let _ = self.child.wait();
                 return Ok(End::Exited(status.code().unwrap_or(-1)));
             }
             let end = if interrupted() {

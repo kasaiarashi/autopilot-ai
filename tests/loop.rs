@@ -144,6 +144,10 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "a_helper_left_behind_holds_nothing_up",
+            a_helper_left_behind_holds_nothing_up,
+        ),
+        (
             "a_notify_command_gets_every_note",
             a_notify_command_gets_every_note,
         ),
@@ -233,6 +237,8 @@ fn main() {
 // ---- the fake agent ----
 
 /// Each session takes the first line of `<home>/script`: `<agent> <behaviour>`.
+// One behaviour leaves a process running on purpose.
+#[allow(clippy::zombie_processes)]
 fn fake_agent(arguments: &[String]) -> i32 {
     let name = arguments.get(1).expect("the agent name");
     let home = PathBuf::from(std::env::var("AUTOPILOT_HOME").unwrap());
@@ -579,6 +585,15 @@ fn fake_agent(arguments: &[String]) -> i32 {
                 .unwrap();
             assert!(status.success());
             report(&["task", "done", &task, "--result", "seen"]);
+        }
+        // Reports and ends while a process that it started runs on, as a build server does.
+        "leaves-helper" => {
+            Command::new(std::env::current_exe().unwrap())
+                .arg("Read the file nothing")
+                .env("FAKE_SURVIVOR", home.join("helper-survived"))
+                .spawn()
+                .unwrap();
+            report(&["task", "done", &task, "--result", "did it"]);
         }
         "wait-for-pause" => {
             let go = home.join("go");
@@ -2877,6 +2892,31 @@ fn only_a_lost_worker_starts_at_logon() {
     rig.ok(&["stop", &job.id]);
     logon();
     assert!(!job.is_running());
+}
+
+/// A command is over when its own process ends. What it left running is ended, not waited for.
+fn a_helper_left_behind_holds_nothing_up() {
+    let rig = Rig::new();
+    // The verify command leaves a helper too, one that would run for long.
+    let verify = if cfg!(windows) {
+        "start /b ping -n 40 127.0.0.1 >nul 2>&1"
+    } else {
+        "sleep 40 >/dev/null 2>&1 &"
+    };
+    let job = rig.create(serde_json::json!({ "tasks": [{ "title": "a", "verify": verify }] }));
+    rig.script(&["fake leaves-helper", "fake complete"]);
+    let began = Instant::now();
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert!(
+        began.elapsed() < Duration::from_secs(25),
+        "the worker waited for a helper: {:?}",
+        began.elapsed()
+    );
+    thread::sleep(SURVIVOR_DELAY + Duration::from_secs(2));
+    assert!(
+        !rig.home.join("helper-survived").exists(),
+        "the agent's helper was not ended"
+    );
 }
 
 fn walk(folder: &Path) -> Vec<PathBuf> {

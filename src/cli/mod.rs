@@ -3,6 +3,7 @@
 mod autostart;
 mod create;
 mod import;
+mod update;
 mod view;
 
 use crate::agents;
@@ -60,6 +61,18 @@ enum Command {
     /// Used by a session of a Perforce job: open its files in the task's changelist
     #[command(subcommand)]
     P4(P4Command),
+    /// Replace this program with the latest release
+    Update {
+        /// Only say whether there is a newer release
+        #[arg(long)]
+        check: bool,
+        /// A release such as v0.2.1. Default: the latest
+        #[arg(long)]
+        version: Option<String>,
+        /// Install it also when it is this version or an older one
+        #[arg(long)]
+        force: bool,
+    },
     /// Check the installed agents, the skill files and the settings
     Doctor,
     /// Show or change settings
@@ -192,6 +205,15 @@ struct StatusArgs {
     /// Print JSON
     #[arg(long)]
     json: bool,
+    /// Only the open tasks, all of them, in the order they run
+    #[arg(long, conflicts_with_all = ["all", "json", "watch"])]
+    open: bool,
+    /// Only the blocked tasks, all of them, with their reasons
+    #[arg(long, conflicts_with_all = ["all", "json", "watch"])]
+    blocked: bool,
+    /// Only the finished tasks, all of them, the newest first
+    #[arg(long, conflicts_with_all = ["all", "json", "watch"])]
+    done: bool,
     /// Refresh every few seconds until the worker ends
     #[arg(short, long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "3")]
     watch: Option<u64>,
@@ -508,6 +530,21 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::P4(command) => p4(command),
+        Command::Update {
+            check,
+            version,
+            force,
+        } => {
+            refuse_inside_session("update autopilot")?;
+            update::update(
+                &home,
+                update::Options {
+                    check,
+                    version,
+                    force,
+                },
+            )
+        }
         Command::Doctor => doctor(&home),
         Command::Config(command) => config(&home, command),
         Command::Integrate(args) => integrate_command(&home, args),
@@ -895,6 +932,14 @@ fn status(home: &Home, args: StatusArgs) -> Result<()> {
     };
     if args.json {
         return view::json(&dir, &dir.load_job()?);
+    }
+    let asked = view::Sections {
+        open: args.open,
+        blocked: args.blocked,
+        done: args.done,
+    };
+    if asked.any() {
+        return view::sections(&dir, asked);
     }
     match args.watch {
         Some(seconds) => view::watch_status(&dir, home, seconds),

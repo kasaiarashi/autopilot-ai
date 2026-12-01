@@ -144,6 +144,14 @@ fn main() {
         ),
         ("a_policy_needs_trust", a_policy_needs_trust),
         (
+            "status_keeps_the_sections_apart",
+            status_keeps_the_sections_apart,
+        ),
+        (
+            "update_installs_only_a_good_release",
+            update_installs_only_a_good_release,
+        ),
+        (
             "a_helper_left_behind_holds_nothing_up",
             a_helper_left_behind_holds_nothing_up,
         ),
@@ -2916,6 +2924,236 @@ fn a_helper_left_behind_holds_nothing_up() {
     assert!(
         !rig.home.join("helper-survived").exists(),
         "the agent's helper was not ended"
+    );
+}
+
+/// A release server on this computer: `/latest` forwards to the tag, `/download/…` gives the files.
+fn release_server(latest: &str, files: Vec<(String, Vec<u8>)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let latest = format!("{address}/tag/{latest}");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let found = files.iter().find(|(name, _)| *name == path);
+            let (head, body) = if path == "/latest" {
+                (format!("302 Found\r\nLocation: {latest}"), Vec::new())
+            } else if let Some((_, body)) = found {
+                ("200 OK".to_string(), body.clone())
+            } else {
+                ("404 Not Found".to_string(), Vec::new())
+            };
+            let stream = reader.get_mut();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    address
+}
+
+fn update_installs_only_a_good_release() {
+    use sha2::{Digest, Sha256};
+    let rig = Rig::new();
+    let base = rig.home.parent().unwrap();
+    let name = if cfg!(windows) {
+        "autopilot.exe"
+    } else {
+        "autopilot"
+    };
+    // The "release" holds this very build, so it reports this version and no other.
+    let staging = base.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    fs::copy(AUTOPILOT, staging.join(name)).unwrap();
+    let processor = std::env::consts::ARCH;
+    let archive = match std::env::consts::OS {
+        "windows" => format!("autopilot-{processor}-pc-windows-msvc.zip"),
+        "linux" => format!("autopilot-{processor}-unknown-linux-musl.tar.gz"),
+        _ => format!("autopilot-{processor}-apple-darwin.tar.gz"),
+    };
+    let packed = base.join(&archive);
+    let mut tar = if cfg!(windows) {
+        let windows = std::env::var("SystemRoot").unwrap();
+        let mut command = Command::new(Path::new(&windows).join("System32").join("tar.exe"));
+        command.args(["-a", "-cf"]);
+        command
+    } else {
+        let mut command = Command::new("tar");
+        command.arg("-czf");
+        command
+    };
+    let made = tar.arg(&packed).arg("-C").arg(&staging).arg(name).status();
+    assert!(made.unwrap().success());
+    let bytes = fs::read(&packed).unwrap();
+    let sums: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let version = env!("CARGO_PKG_VERSION");
+    let release = |tag: &str, sums: &str| {
+        vec![
+            (
+                format!("/download/{tag}/SHA256SUMS"),
+                format!("{sums}  {archive}\n").into_bytes(),
+            ),
+            (format!("/download/{tag}/{archive}"), bytes.clone()),
+        ]
+    };
+    let tag = format!("v{version}");
+    let mut files = release(&tag, &sums);
+    files.extend(release("v999.0.0", &sums));
+    let good = release_server("v999.0.0", files);
+    let broken = release_server(&tag, release(&tag, &"0".repeat(64)));
+
+    let installed = base.join("installed");
+    fs::create_dir_all(&installed).unwrap();
+    let program = installed.join(name);
+    fs::copy(AUTOPILOT, &program).unwrap();
+    let update = |server: &str, arguments: &[&str], session: bool| {
+        let mut command = Command::new(&program);
+        command
+            .arg("update")
+            .args(arguments)
+            .current_dir(&rig.project)
+            .env("AUTOPILOT_HOME", &rig.home)
+            .env("AUTOPILOT_RELEASES", server)
+            // No skill of the real user is looked at.
+            .env("HOME", base)
+            .env("USERPROFILE", base)
+            .env_remove("AUTOPILOT_SESSION");
+        if session {
+            command.env("AUTOPILOT_SESSION", "1");
+        }
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (output.status.success(), said)
+    };
+    let copies = || {
+        fs::read_dir(&installed)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy() != name)
+            .count()
+    };
+
+    let (ok, said) = update(&good, &["--check"], false);
+    assert!(ok && said.contains("999.0.0 is available"), "{said}");
+    // The latest release is not what its tag says.
+    let (ok, said) = update(&good, &[], false);
+    assert!(!ok && said.contains("reports"), "{said}");
+    let (ok, said) = update(&broken, &["--force"], false);
+    assert!(!ok && said.contains("checksum"), "{said}");
+    let (ok, said) = update(&broken, &[], false);
+    assert!(ok && said.contains("nothing to do"), "{said}");
+    let (ok, said) = update(&good, &["--version", &tag, "--force"], true);
+    assert!(!ok && said.contains("session"), "{said}");
+    let (ok, said) = update("http://example.invalid/releases", &[], false);
+    assert!(!ok && said.contains("https"), "{said}");
+    // A release that cannot read the settings is not installed.
+    let settings = rig.home.join("config.toml");
+    let usual = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, format!("a_newer_setting = true\n{usual}")).unwrap();
+    let (ok, said) = update(&good, &["--version", &tag, "--force"], false);
+    assert!(!ok && said.contains("cannot read your settings"), "{said}");
+    fs::write(&settings, usual).unwrap();
+    assert_eq!(copies(), 0, "a refused update left files");
+
+    let (ok, said) = update(&good, &["--version", &tag, "--force"], false);
+    assert!(ok && said.contains("Updated from"), "{said}");
+    let output = Command::new(&program).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("autopilot {version}")
+    );
+}
+
+fn status_keeps_the_sections_apart() {
+    let rig = Rig::new();
+    let many: Vec<serde_json::Value> = (1..=40)
+        .map(|n| serde_json::json!({ "id": format!("ITEM-{n:02}"), "title": format!("ITEM-{n:02} do part {n}") }))
+        .collect();
+    let job = rig.create(serde_json::json!({ "tasks": many }));
+    let set = |id: &str, status: Status, updated: &str| {
+        job.queue()
+            .update(id, |t| {
+                t.status = status;
+                t.result = format!("reason of {id}");
+                Ok(())
+            })
+            .unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(job.tasks_file()).unwrap()).unwrap();
+        for task in file["tasks"].as_array_mut().unwrap() {
+            if task["id"] == id {
+                task["updated"] = updated.into();
+            }
+        }
+        fs::write(job.tasks_file(), file.to_string()).unwrap();
+    };
+    for n in 1..=8 {
+        set(
+            &format!("ITEM-{n:02}"),
+            Status::Done,
+            &format!("2026-01-0{n} 10:00:00"),
+        );
+    }
+    for n in 9..=15 {
+        set(
+            &format!("ITEM-{n:02}"),
+            Status::Blocked,
+            "2026-01-01 10:00:00",
+        );
+    }
+    set("ITEM-30", Status::Active, "2026-01-01 10:00:00");
+
+    let all = rig.ok(&["status", &job.id]);
+    let at = |text: &str| {
+        all.find(text)
+            .unwrap_or_else(|| panic!("no '{text}' in {all}"))
+    };
+    let (open, blocked, done) = (
+        at("OPEN, in the order they run (25)"),
+        at("BLOCKED (7)"),
+        at("DONE, newest first (8)"),
+    );
+    assert!(open < blocked && blocked < done, "{all}");
+    // The active task is the next to run; each long section is cut and says where the rest is.
+    assert!(at("ITEM-30") < at("ITEM-16"));
+    assert!(all.contains("15 more: autopilot status --open"), "{all}");
+    assert!(all.contains("2 more: autopilot status --blocked"), "{all}");
+    assert!(all.contains("3 more: autopilot status --done"), "{all}");
+    assert!(
+        at("ITEM-08") < at("ITEM-04"),
+        "the newest finished task is first"
+    );
+    assert!(!all.contains("ITEM-01"), "{all}");
+    assert!(!all.contains("ITEM-30 ITEM-30"), "the id is said once");
+
+    let only = rig.ok(&["status", &job.id, "--blocked"]);
+    assert!(
+        only.contains("ITEM-15") && only.contains("reason of ITEM-15"),
+        "{only}"
+    );
+    assert!(!only.contains("ITEM-16") && !only.contains("DONE") && !only.contains("progress"));
+    let two = rig.ok(&["status", &job.id, "--open", "--done"]);
+    assert!(two.contains("ITEM-40") && two.contains("ITEM-01") && !two.contains("BLOCKED"));
+    assert!(
+        !rig.autopilot(&["status", "--done", "--all"])
+            .status
+            .success()
     );
 }
 

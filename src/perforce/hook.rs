@@ -333,7 +333,7 @@ mod tests {
             "\"C:/Program Files/Perforce/p4.exe\" sync",
             "echo ok; p4 sync",
             "cbt submit --no-submit",
-            "W:/Cherry/Build/Tools/cbt.exe --repo W:/Cherry submit",
+            "C:/work/tools/cbt.exe --repo C:/work submit",
         ] {
             assert!(forbidden(line, Some(12)).is_some(), "{line}");
         }
@@ -355,7 +355,7 @@ mod tests {
             "p4 resolve -am a.cpp",
             "p4 --field \"Description=autopilot j T1: x; y\" change -o 12 | p4 change -i",
             "autopilot p4 delete a.cpp",
-            "cbt build CherryEditor",
+            "cbt build App",
             "echo \"p4 sync\"",
             "git status",
         ] {

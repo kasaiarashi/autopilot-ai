@@ -1360,7 +1360,8 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
             }
             config.fallback_agents = names;
         }
-        "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" => {
+        "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" | "notes-max-kb"
+        | "temp-days" => {
             let defaults = store::CleanupConfig::default();
             let number: Option<u64> = match value {
                 Some(value) => Some(
@@ -1377,6 +1378,8 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
                 }
                 "log-days" => rules.log_days = number.unwrap_or(defaults.log_days),
                 "job-days" => rules.job_days = number.unwrap_or(defaults.job_days),
+                "notes-max-kb" => rules.notes_max_kb = number.unwrap_or(defaults.notes_max_kb),
+                "temp-days" => rules.temp_days = number.unwrap_or(defaults.temp_days),
                 _ => rules.max_transcript_mb = number.unwrap_or(defaults.max_transcript_mb),
             }
         }

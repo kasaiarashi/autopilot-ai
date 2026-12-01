@@ -342,6 +342,8 @@ The project's `config.toml` goes over yours. Because it can arrive with a reposi
 
 ### Cleanup
 
+Two more rules are off until you set them. `notes-max-kb` (40 is a good size): between sessions, the oldest sections of a job's notes move to `notes.archive.md`, which sessions are told to search, not to read whole; the text before the first section stays. `temp-days`: between sessions, older files of the job's temp folder are deleted, except those that the notes or the archive name (a named folder keeps what is in it). Links and junctions are never followed or removed. With parallel lanes, no new session starts while the notes wait to be cut.
+
 Old logs do not pile up. The worker keeps the logs of the last 30 sessions of a job for up to 14 days, caps each transcript at 5 MB (plus one older part), rotates its own log, removes left-over worktrees that hold no uncommitted changes, and deletes completed jobs after 30 days. Branches that are not merged are never deleted.
 
 ```sh

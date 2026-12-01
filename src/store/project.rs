@@ -58,6 +58,8 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 # log_days = 14
 # job_days = 30
 # max_transcript_mb = 5
+# notes_max_kb = 40   # older notes move to notes.archive.md
+# temp_days = 3       # older temp files go, unless the notes name them
 "#;
 
 #[derive(Debug, Clone)]
@@ -175,7 +177,8 @@ impl Project {
         let section = match key {
             "heartbeat-minutes" | "teams-webhook" | "slack-webhook" | "ntfy-url" | "ntfy-token"
             | "notify-command" | "picture-dir" => Some("notify"),
-            "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" => Some("cleanup"),
+            "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" | "notes-max-kb"
+            | "temp-days" => Some("cleanup"),
             _ => None,
         };
         let value = match source {

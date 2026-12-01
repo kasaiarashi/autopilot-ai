@@ -70,6 +70,8 @@ struct DeliveryRetry {
     stuck: Option<String>,
 }
 
+const TEMP_SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
 /// How much of a hook's output goes into the note. Its end says what went wrong.
 const HOOK_NOTE_CHARS: usize = 500;
 
@@ -127,6 +129,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         retry_at: HashMap::new(),
         hook_outage: None,
         delivery: DeliveryRetry::default(),
+        temp_swept: None,
         unreviewed: false,
         idle_noted: false,
         sender,
@@ -202,6 +205,8 @@ struct Worker {
     /// Set while a `before_session` hook fails or Perforce is not ready.
     hook_outage: Option<HookOutage>,
     delivery: DeliveryRetry,
+    /// When old temp files were looked for last.
+    temp_swept: Option<Instant>,
     /// A standing job: work was finished since its last review.
     unreviewed: bool,
     idle_noted: bool,
@@ -310,6 +315,10 @@ impl Worker {
         // Between sessions, so that no session works in the folder during a sync or a submit.
         if self.state.running.is_empty() {
             self.deliver_waiting()?;
+            self.tidy();
+        } else if cleanup::notes_too_long(&shared.dir, &shared.config) {
+            // The notes can only be cut while no session writes them: start nothing more until then.
+            return Ok(None);
         }
 
         let queue = shared.dir.queue();
@@ -423,6 +432,31 @@ impl Worker {
             Choice::Limited(until) => self.wait_for_limit(until)?,
         }
         Ok(None)
+    }
+
+    /// Keeps the notes short and the temp folder small. A failure is logged and stops nothing.
+    fn tidy(&mut self) {
+        let shared = self.shared.clone();
+        match cleanup::trim_notes(&shared.dir, &shared.config) {
+            Ok(true) => shared.log("older notes moved to notes.archive.md"),
+            Ok(false) => {}
+            Err(error) => shared.log(&format!("the notes stay long: {error:#}")),
+        }
+        if self
+            .temp_swept
+            .is_some_and(|at| at.elapsed() < TEMP_SWEEP_EVERY)
+        {
+            return;
+        }
+        self.temp_swept = Some(Instant::now());
+        match cleanup::old_temp_files(&shared.dir, &shared.job, &shared.config) {
+            Ok((0, _)) => {}
+            Ok((files, bytes)) => shared.log(&format!(
+                "removed {files} old temp files, {} MB",
+                bytes / (1024 * 1024)
+            )),
+            Err(error) => shared.log(&format!("old temp files stay: {error:#}")),
+        }
     }
 
     /// Tries the first delivery that waits, when its try is due.

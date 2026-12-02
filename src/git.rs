@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn output(folder: &Path, arguments: &[&str]) -> Result<(bool, String)> {
+pub fn output(folder: &Path, arguments: &[&str]) -> Result<(bool, String)> {
     let output = Command::new("git")
         .arg("-C")
         .arg(folder)

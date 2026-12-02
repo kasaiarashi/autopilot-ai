@@ -49,6 +49,10 @@ pub struct Job {
     /// A shell command that must pass before the job counts as complete.
     #[serde(default)]
     pub verify: Option<String>,
+    /// Set for a board worker's job: each finished task goes to trunk of the project's repository, and the
+    /// worktree starts each task from the newest trunk.
+    #[serde(default)]
+    pub board: Option<crate::board::Link>,
 }
 
 impl Job {

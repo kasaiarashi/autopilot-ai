@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod azure;
+pub mod board;
 pub mod bot;
 pub mod cleanup;
 pub mod cli;

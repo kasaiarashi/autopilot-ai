@@ -100,6 +100,8 @@ struct PlanFile {
     #[serde(default)]
     verify: Option<String>,
     #[serde(default)]
+    board: Option<crate::board::Link>,
+    #[serde(default)]
     tasks: Vec<NewTask>,
 }
 
@@ -220,6 +222,9 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
                 Delivery::Off
             }
         });
+    if plan.board.is_some() && !use_worktree {
+        bail!("a board job works in its own git worktree (`worktree`: true)");
+    }
     if use_worktree && perforce != Delivery::Off {
         bail!(
             "a Perforce job works in place: parallel lanes and --worktree are git worktrees (use one lane, or set \"perforce\": \"off\")"
@@ -280,6 +285,7 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         limits: plan.limits,
         hooks: plan.hooks,
         verify: plan.verify.filter(|v| !v.trim().is_empty()),
+        board: plan.board.take(),
     };
 
     // From here on, a failure removes the new folder, so that no half-made job stays behind.

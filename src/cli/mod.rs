@@ -1,6 +1,7 @@
 //! The command line.
 
 pub(crate) mod autostart;
+mod board;
 mod bot;
 mod create;
 mod import;
@@ -170,6 +171,9 @@ enum Command {
     /// Check Teams and Slack notes
     #[command(subcommand)]
     Notify(NotifyCommand),
+    /// The team board: a lead hands out tasks, every developer's autopilot takes its own
+    #[command(subcommand)]
+    Board(board::BoardCommand),
     /// Chat bots for notes: set them up once, and share them or give a project its own
     #[command(subcommand)]
     Bot(bot::BotCommand),
@@ -744,6 +748,7 @@ pub fn run() -> Result<()> {
         Command::Task(command) => task(&home, command),
         Command::Notify(NotifyCommand::Test { picture }) => notify_test(&home, &picture),
         Command::Bot(command) => bot::run(&home, command),
+        Command::Board(command) => board::run(&home, command),
     }
 }
 

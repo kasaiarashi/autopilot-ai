@@ -8,6 +8,7 @@ use super::process::{self, End, Output};
 use super::prompt;
 use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
+use crate::board;
 use crate::git;
 use crate::notify::{Channel, Level, Note, Notifier};
 use crate::notify_command;
@@ -456,14 +457,66 @@ impl Shared {
         })?;
         let blocked = task.status == Status::Blocked;
         self.log(&format!(
-            "task {id} failed (attempt {} of {max}){}",
+            "task {id} failed (attempt {} of {max}){}: {}",
             task.attempts,
-            if blocked { ": blocked" } else { "" }
+            if blocked { ", blocked" } else { "" },
+            last_chars(reason.trim(), 400).replace('\n', " | ")
         ));
         if blocked {
             self.notify_blocked(&task);
         }
         Ok(blocked)
+    }
+
+    /// Puts the committed task on trunk: brings it up to date, checks it again when trunk moved, pushes. A
+    /// push that lost a race starts again. `Err` is what the next session must fix.
+    fn deliver_to_trunk(
+        &self,
+        task: &Task,
+        place: &Place,
+        link: &board::Link,
+    ) -> Result<std::result::Result<String, String>> {
+        const TRIES: u32 = 5;
+        for _ in 0..TRIES {
+            let changed = {
+                let _guard = self.git.lock();
+                match board::integrate(&place.folder, link) {
+                    Ok(Ok(changed)) => changed,
+                    Ok(Err(conflict)) => return Ok(Err(conflict)),
+                    Err(error) => return Ok(Err(format!("Delivery to trunk failed: {error:#}"))),
+                }
+            };
+            if changed && let Some(verify) = &task.verify {
+                let (end, output) = self.run_shell("verify", verify, place, Some(&task.id))?;
+                if end == End::Interrupted {
+                    return Ok(Err("interrupted".into()));
+                }
+                if !end.succeeded() {
+                    return Ok(Err(format!(
+                        "Trunk moved, and the verify command `{verify}` fails on the task together with it ({}). Output:
+{output}",
+                        end.describe()
+                    )));
+                }
+            }
+            let pushed = {
+                let _guard = self.git.lock();
+                board::push(&place.folder, link)
+            };
+            match pushed {
+                Ok(board::Pushed::Sha(sha)) => {
+                    return Ok(Ok(sha.chars().take(10).collect()));
+                }
+                Ok(board::Pushed::Raced) => continue,
+                Ok(board::Pushed::Refused(text)) => {
+                    return Ok(Err(format!("The push to trunk was refused: {text}")));
+                }
+                Err(error) => return Ok(Err(format!("The push to trunk failed: {error:#}"))),
+            }
+        }
+        Ok(Err(
+            "Trunk moved on every try; the push will be tried again.".into(),
+        ))
     }
 
     /// What follows a task that passed its checks: the commit in a job worktree, then the hook.
@@ -479,8 +532,24 @@ impl Shared {
                 return Ok(false);
             }
         }
+        let mut commit = String::new();
+        if let Some(link) = &self.job.board {
+            match self.deliver_to_trunk(task, place, link)? {
+                Ok(sha) => commit = sha,
+                Err(why) => {
+                    if self.stop_requested() {
+                        return Ok(false);
+                    }
+                    self.count_failure(&task.id, &why)?;
+                    return Ok(false);
+                }
+            }
+        }
         self.dir.queue().update(&task.id, |t| {
             t.status = Status::Done;
+            if !commit.is_empty() {
+                t.result = format!("{} (on trunk: {commit})", t.result.trim());
+            }
             Ok(())
         })?;
         self.log(&format!("task {} done", task.id));
@@ -747,6 +816,13 @@ fn agent_session(
     let task = spec.task.as_ref();
     let task_id = task.map(|t| t.id.as_str());
 
+    // A board job starts each task from the newest trunk. Offline, the task starts from what is there.
+    if let Some(link) = &shared.job.board
+        && spec.phase == Phase::Work
+        && let Err(error) = board::refresh(&place.folder, link)
+    {
+        shared.log(&format!("could not update from trunk: {error:#}"));
+    }
     let hooks = [
         &shared.config.policy.hooks.before_session,
         &shared.job.hooks.before_session,

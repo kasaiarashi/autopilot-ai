@@ -119,6 +119,40 @@ Tasks run in **lanes**. Tasks of one lane run one after another and **share one 
 
 Without lanes (and without `--worktree`) a job works **in place**.
 
+## Team board: one lead, many autopilots
+
+For a team on one git repository with trunk-based development. **One lead assigns tasks; each developer's own autopilot takes its tasks, works on them on their own computer, and puts the result on trunk.** The work runs in parallel, on many computers.
+
+autopilot hosts no server. The board is a file, `board.json`, on a branch of **your own repository** (`autopilot-board`, with no code on it). Whoever can push to the repository can use the board, and every change to it is a push that git refuses if someone else pushed first. So two autopilots can never both claim one task.
+
+```sh
+# the lead, once, in the repository
+autopilot board init                       # trunk is the branch you are on; `--trunk main` names it
+autopilot board assign "Add CSV export" --to ada@example.com --verify "cargo test export"
+autopilot board assign "Update the docs" --depends-on B1       # any free autopilot takes it
+autopilot board assign --from tasks.json                       # many at once
+autopilot board list
+
+# every developer, including the lead, in their own clone
+autopilot board work --background          # looks every 30 s, `--slots 2` for two tasks at once
+autopilot board stop
+```
+
+How a task travels:
+
+1. **Assign.** The lead's agent can run `autopilot board assign` itself, as it would `task add`. `--to` is an email, or `any`. `--depends-on` waits for board tasks to be done; `--priority` goes first.
+2. **Claim.** A developer's `board work` finds tasks that are theirs (or `any`) and ready, and claims one by pushing the board. Their email comes from `AUTOPILOT_DEVELOPER_EMAIL`, else `git config user.email`.
+3. **Work.** The task goes into a standing job called `board` that works in its own git worktree, which starts each task from the newest trunk. It is an ordinary job: `autopilot status`, `watch`, `pause`, notes in Teams, limits and fallback agents all work.
+4. **Deliver.** After the task's `verify` passes, the worker commits, rebases onto trunk, runs `verify` again if trunk moved, and pushes to trunk. If someone pushed first, it starts again. If the same files changed on trunk, the open merge goes back to the agent as a failed attempt to resolve.
+5. **Report.** `board work` marks the task done on the board, with the commit. A blocked task shows as blocked, with the reason.
+
+The lead can `board release B3 [--to email]` (take a task back from whoever holds it), `board cancel B3`, and `board lead <email>` (let another developer assign). A task that its holder's computer stops working on for 2 hours (no sign of life) is free again if it was for `any`; one for a named person stays theirs until the lead releases it. `board list` shows these as `stale`.
+
+- **Work lands on trunk without a pull request**, after your `verify` and, if you set one, the `[policy]` review of the project. Without a good `verify`, the agents' work is as good as their own checking. Branch protection that forbids direct pushes to trunk stops delivery with a refused push.
+- **The lead check is a safeguard, not security.** Git cannot say who changed which line of `board.json`. Autopilots ignore tasks that were not assigned by a lead, but someone who can push the board branch can change it. Restrict that branch in your Git host if that matters.
+- **No network:** agents go on with what they have. Their delivery to trunk and their reports are tried again.
+- The board job needs a git remote (`--remote` if it is not `origin`) and runs agents with every permission, like any autopilot job.
+
 ## Usage limits
 
 The worker reads a limit from the agent's stream (Claude Code reports it with its reset time) or from its error output. Then:
@@ -267,6 +301,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot task import --from queue.json [--dry-run]` | Take over another loop's queue. The file holds `items` with `id`, `title`, `kind` (`implement`, `plan`, `command`), `status` (`open`, `active`, `done`, `parked`), `owner`, `acceptance`, `result` and `command` (its arguments, after `--command-prefix`). Ids stay. The active item runs first, then the owner's, then the others; parked ones become blocked. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
+| `autopilot board init` / `assign` / `list` / `work` | The team board. See [Team board](#team-board-one-lead-many-autopilots). |
 | `autopilot job list` / `remove <id>` | All jobs; delete one. |
 | `autopilot start [job]` / `run [job]` | Start in the background, or run in this terminal. |
 

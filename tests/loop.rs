@@ -108,6 +108,10 @@ fn main() {
             a_merge_conflict_becomes_a_task,
         ),
         (
+            "a_lead_hands_tasks_to_two_developers_who_deliver_to_trunk",
+            a_lead_hands_tasks_to_two_developers_who_deliver_to_trunk,
+        ),
+        (
             "limits_are_shared_and_can_be_cleared",
             limits_are_shared_and_can_be_cleared,
         ),
@@ -1875,6 +1879,162 @@ fn lanes_run_in_parallel_and_clean_up() {
     rig.script_for("", &["fake complete"]);
     assert_eq!(rig.run(&job), JobStatus::Completed);
     assert!(!tree.root.exists());
+}
+
+/// Runs autopilot in a rig as the developer with this email.
+fn as_developer(rig: &Rig, email: &str, arguments: &[&str]) -> Output {
+    rig.command(arguments)
+        .env("AUTOPILOT_DEVELOPER_EMAIL", email)
+        .output()
+        .unwrap()
+}
+
+fn developer_ok(rig: &Rig, email: &str, arguments: &[&str]) -> String {
+    let output = as_developer(rig, email, arguments);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{email}: autopilot {arguments:?}: {text}"
+    );
+    text
+}
+
+fn a_lead_hands_tasks_to_two_developers_who_deliver_to_trunk() {
+    const LEAD: &str = "lead@example.com";
+    const ADA: &str = "ada@example.com";
+    let lead = Rig::new().with_git();
+    let ada = Rig::new();
+    let remote = lead.home.parent().unwrap().join("remote.git");
+    git(
+        lead.home.parent().unwrap(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+    git(
+        &lead.project,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&lead.project, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &ada.project,
+        &["clone", "-q", remote.to_str().unwrap(), "."],
+    );
+    git(&ada.project, &["config", "user.name", "Ada"]);
+    git(&ada.project, &["config", "user.email", ADA]);
+    git(&ada.project, &["config", "commit.gpgsign", "false"]);
+
+    // Nobody works without a board, and only the lead starts one and gives out work.
+    assert!(
+        !as_developer(&ada, ADA, &["board", "work", "--once"])
+            .status
+            .success()
+    );
+    developer_ok(&lead, LEAD, &["board", "init"]);
+    assert!(
+        !as_developer(&ada, ADA, &["board", "assign", "sneaky"])
+            .status
+            .success(),
+        "a member assigned a task"
+    );
+    developer_ok(
+        &lead,
+        LEAD,
+        &[
+            "board",
+            "assign",
+            "lead's part",
+            "--to",
+            LEAD,
+            "--verify",
+            &exists("B1.ok"),
+        ],
+    );
+    developer_ok(&lead, LEAD, &["board", "assign", "ada's part", "--to", ADA]);
+    developer_ok(
+        &lead,
+        LEAD,
+        &["board", "assign", "last one", "--depends-on", "B1,B2"],
+    );
+
+    // Each autopilot takes only its own task, and the third waits for the first two.
+    developer_ok(&lead, LEAD, &["board", "work", "--once"]);
+    developer_ok(&ada, ADA, &["board", "work", "--once"]);
+    let (lead_job, _) = Home::new(&lead.home).list_jobs().unwrap().pop().unwrap();
+    let (ada_job, _) = Home::new(&ada.home).list_jobs().unwrap().pop().unwrap();
+    assert_eq!(
+        tasks(&lead_job)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["B1"]
+    );
+    assert_eq!(
+        tasks(&ada_job)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["B2"]
+    );
+
+    // Both work at the same time on their own computers.
+    lead.script_for("B1", &["fake work"]);
+    ada.script_for("B2", &["fake work"]);
+    lead.ok(&["start", &lead_job.id]);
+    ada.ok(&["start", &ada_job.id]);
+    wait_until("both tasks are done", || {
+        let done = tasks(&lead_job)
+            .iter()
+            .chain(tasks(&ada_job).iter())
+            .all(|t| t.status == Status::Done);
+        if !done && std::env::var_os("BOARD_DEBUG").is_some() {
+            for job in [&lead_job, &ada_job] {
+                println!(
+                    "--- {:?}
+{}",
+                    tasks(job)
+                        .iter()
+                        .map(|t| (t.id.clone(), t.status, t.last_failure.clone()))
+                        .collect::<Vec<_>>(),
+                    fs::read_to_string(job.worker_log()).unwrap_or_default()
+                );
+            }
+            thread::sleep(Duration::from_secs(10));
+        }
+        done
+    });
+    lead.ok(&["pause", &lead_job.id]);
+    ada.ok(&["pause", &ada_job.id]);
+
+    // Trunk holds both, and the board knows.
+    let files = git(&remote, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        files.contains("B1.ok") && files.contains("B2.ok"),
+        "{files}"
+    );
+    developer_ok(&lead, LEAD, &["board", "work", "--once"]);
+    developer_ok(&ada, ADA, &["board", "work", "--once"]);
+    let listing = developer_ok(&lead, LEAD, &["board", "list"]);
+    assert_eq!(listing.matches(" done ").count(), 2, "{listing}");
+
+    // The last task is free now, for whoever looks first.
+    developer_ok(&ada, ADA, &["board", "work", "--once"]);
+    assert!(
+        tasks(&ada_job).iter().any(|t| t.id == "B3"),
+        "{:?}",
+        tasks(&ada_job)
+    );
+    let listing = developer_ok(&lead, LEAD, &["board", "list"]);
+    assert!(
+        listing.contains("claimed") && listing.contains(ADA),
+        "{listing}"
+    );
 }
 
 fn a_merge_conflict_becomes_a_task() {

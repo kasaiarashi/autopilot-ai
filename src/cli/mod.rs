@@ -572,6 +572,7 @@ pub fn run() -> Result<()> {
                 project.config_file().display()
             );
             say!("  {} {}", paint(DIM, "temp"), project.temp_dir().display());
+            bot::offer_setup(&home, project.folder());
             Ok(())
         }
         Command::Trust => {
@@ -1874,6 +1875,7 @@ fn notify_test(home: &Home, pictures: &[PathBuf]) -> Result<()> {
                 scratch: &scratch,
                 pictures: None,
                 sent: &scratch.join("sent.json"),
+                who: notifier.who(),
             },
             &note,
         )?;

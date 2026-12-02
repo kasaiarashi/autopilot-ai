@@ -84,6 +84,10 @@ fn main() {
         ),
         ("notes_reach_the_webhook", notes_reach_the_webhook),
         (
+            "a_shared_setup_is_imported_offered_and_notes_say_who_sent_them",
+            a_shared_setup_is_imported_offered_and_notes_say_who_sent_them,
+        ),
+        (
             "tasks_are_placed_moved_and_given_priority",
             tasks_are_placed_moved_and_given_priority,
         ),
@@ -981,6 +985,9 @@ impl Rig {
             .env_remove("AUTOPILOT_NTFY_TOKEN")
             .env_remove("AUTOPILOT_TASK")
             .env_remove("AUTOPILOT_LANE")
+            // Without these, each run would ask git and the Azure CLI who the developer is.
+            .env("AUTOPILOT_DEVELOPER_NAME", "Test Developer")
+            .env("AUTOPILOT_DEVELOPER_EMAIL", "test@example.com")
             .envs(self.environment.iter().map(|(k, v)| (k, v)));
         command
     }
@@ -1431,6 +1438,80 @@ fn tasks_are_placed_moved_and_given_priority() {
     let order = queue_order(&rig);
     let at = |id: &str| order.iter().position(|t| t == id).unwrap();
     assert_eq!(at("build"), at("T2") + 1, "{order:?}");
+}
+
+fn a_shared_setup_is_imported_offered_and_notes_say_who_sent_them() {
+    let (address, received) = web_server_answering("{\"ok\":true,\"access_token\":\"minted\"}");
+    let mut rig = Rig::new();
+    rig.environment
+        .push(("AUTOPILOT_DEVELOPER_NAME", "Ada Lovelace".into()));
+    rig.environment
+        .push(("AUTOPILOT_DEVELOPER_EMAIL", "ada@example.com".into()));
+    let setup = |days: u32| {
+        serde_json::json!({
+            "bot": { "name": "team", "type": "teams", "tenant": "contoso", "app_id": "app-9",
+                     "service_url": address, "login_url": address,
+                     "secret_command": "echo setup-secret" },
+            "project": { "channel": "19:team@thread.tacv2",
+                         "storage": { "account": "acct", "container": "screens",
+                                      "key_command": "echo dGVzdCBrZXk=", "url": address,
+                                      "link_days": days } }
+        })
+        .to_string()
+    };
+    let file = rig.project.join("autopilot-bot.json");
+    fs::write(&file, setup(30)).unwrap();
+    // Without a terminal nothing is set up, and a line says how.
+    let said = rig.ok(&["init"]);
+    assert!(said.contains("bot import autopilot-bot.json"), "{said}");
+    assert!(!rig.ok(&["bot", "list"]).contains("team:"));
+    // Importing runs commands, so it asks, and without a terminal it wants --yes.
+    assert!(
+        !rig.autopilot(&["bot", "import", "autopilot-bot.json"])
+            .status
+            .success()
+    );
+    // A secret in the file is refused.
+    fs::write(
+        rig.project.join("bad.json"),
+        setup(30).replace("\"tenant\"", "\"secret\":\"x\",\"tenant\""),
+    )
+    .unwrap();
+    assert!(
+        !rig.autopilot(&["bot", "import", "bad.json", "--yes"])
+            .status
+            .success()
+    );
+    let said = rig.ok(&["bot", "import", "autopilot-bot.json", "--yes"]);
+    assert!(
+        said.contains("echo setup-secret"),
+        "the commands are shown: {said}"
+    );
+    assert!(rig.ok(&["bot", "list"]).contains("team: Teams"));
+    // An approved file is kept in place without asking: take the choice away, and it comes back.
+    rig.ok(&["bot", "unset", "--project"]);
+    let said = rig.ok(&["init"]);
+    assert!(said.contains("you approved this file before"), "{said}");
+    assert!(rig.ok(&["bot", "list"]).contains("This project uses team"));
+    // A changed file is asked about again, and not applied.
+    fs::write(&file, setup(7)).unwrap();
+    let said = rig.ok(&["init"]);
+    assert!(said.contains("bot import autopilot-bot.json"), "{said}");
+    assert!(rig.ok(&["bot", "list"]).contains("links work 30 days"));
+    // The notes say who sent them, in the text and in the data of the message.
+    fs::write(rig.project.join("p.png"), "a picture").unwrap();
+    received.lock().unwrap().clear();
+    rig.ok(&["notify", "test", "--picture", "p.png"]);
+    let notes = received.lock().unwrap().join("\n");
+    for part in [
+        "client_secret=setup-secret",
+        "Sent by Ada Lovelace (ada@example.com)",
+        "autopilot-sender",
+        "ada@example.com",
+        "PUT /screens/",
+    ] {
+        assert!(notes.contains(part), "no '{part}' in {notes}");
+    }
 }
 
 fn notes_go_through_the_shared_or_the_projects_own_bot() {

@@ -5,12 +5,356 @@
 use super::{current_project, refuse_inside_session};
 use crate::bot::{self, Sender};
 use crate::say;
-use crate::store::{BOT_VARIABLES, Bot, BotChoice, BotKind, Config, Home, NO_BOT, Storage};
+use crate::store::{
+    BOT_VARIABLES, Bot, BotChoice, BotKind, Config, Home, NO_BOT, SetupRecord, Storage,
+};
 use crate::{teams_app, ui};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+/// The setup of a bot for a project, to keep in the project and share. It has no secret: the commands in
+/// it get them (`sops decrypt ...`), and `{folder}` stands for the project folder of whoever imports it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    bot: SetupBot,
+    project: SetupProject,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupBot {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    service_url: Option<String>,
+    #[serde(default)]
+    login_url: Option<String>,
+    secret_command: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupProject {
+    channel: String,
+    #[serde(default)]
+    storage: Option<SetupStorage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupStorage {
+    account: String,
+    container: String,
+    key_command: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    link_days: Option<u32>,
+}
+
+/// A command that autopilot will run: one line, and not a page.
+fn check_command(what: &str, line: &str) -> Result<()> {
+    if line.trim().is_empty() || line.contains(['\n', '\r']) || line.len() > 2000 {
+        bail!("the command for {what} is empty, has more than one line or is too long");
+    }
+    Ok(())
+}
+
+/// Reads and checks a shared setup. Nothing is run. Returns the bot and the choice for the project.
+fn setup_from(text: &str, folder: &Path) -> Result<(Bot, BotChoice)> {
+    let setup: Setup = serde_json::from_str(text)
+        .map_err(|error| anyhow::anyhow!("the setup file is not valid: {error}"))?;
+    let (bot, project) = (setup.bot, setup.project);
+    bot::check_name(&bot.name)?;
+    let kind = match bot.kind.as_str() {
+        "teams" => BotKind::Teams,
+        "slack" => BotKind::Slack,
+        _ => bail!("the type of the bot is teams or slack"),
+    };
+    if kind == BotKind::Slack
+        && (bot.tenant.is_some()
+            || bot.app_id.is_some()
+            || bot.login_url.is_some()
+            || project.storage.is_some())
+    {
+        bail!("tenant, app_id, login_url and storage are for Teams bots");
+    }
+    for url in [&bot.service_url, &bot.login_url].into_iter().flatten() {
+        bot::check_url(url)?;
+    }
+    let here = folder.display().to_string();
+    let filled = |line: &str| line.replace("{folder}", &here);
+    check_command("the secret", &bot.secret_command)?;
+    let channel = bot::channel(kind, &project.channel)?;
+    let storage = match project.storage {
+        Some(storage) => {
+            bot::check_storage_name(&storage.account)?;
+            bot::check_storage_name(&storage.container)?;
+            check_command("the storage key", &storage.key_command)?;
+            if let Some(url) = &storage.url {
+                bot::check_url(url)?;
+            }
+            let days = storage.link_days.unwrap_or_else(Storage::usual_link_days);
+            if !(1..=3650).contains(&days) {
+                bail!("link_days is 1 to 3650");
+            }
+            Some(Storage {
+                account: storage.account,
+                container: storage.container,
+                key: None,
+                key_env: None,
+                key_command: Some(filled(&storage.key_command)),
+                url: storage.url,
+                link_days: days,
+            })
+        }
+        None => None,
+    };
+    let new = Bot {
+        kind,
+        channel: None,
+        secret: None,
+        secret_env: None,
+        secret_command: Some(filled(&bot.secret_command)),
+        tenant: bot.tenant,
+        app_id: bot.app_id,
+        service_url: bot.service_url,
+        login_url: bot.login_url,
+        storage: None,
+    };
+    // It must be a bot that can send: nothing is run to find out, the command works where the worker runs.
+    let mut checked = new.clone();
+    checked.secret_command = None;
+    checked.secret = Some("set elsewhere".into());
+    Sender::new(&checked, Some(&channel))
+        .map_err(|error| anyhow::anyhow!("bot '{}' cannot be used: {error:#}", bot.name))?;
+    let choice = BotChoice {
+        bot: bot.name,
+        channel: Some(channel),
+        storage,
+    };
+    Ok((new, choice))
+}
+
+/// The file of the shared setup of a project, in the project folder.
+pub const SETUP_FILE: &str = "autopilot-bot.json";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A setup file that is read and checked, and what it would set.
+struct Prepared {
+    folder: PathBuf,
+    hash: String,
+    bot: Bot,
+    choice: BotChoice,
+}
+
+fn prepare(folder: &Path, file: &Path) -> Result<Prepared> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    if bytes.len() > 64 * 1024 {
+        bail!("{} is too big for a setup file", file.display());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow::anyhow!("{} is not text", file.display()))?;
+    // A Windows editor can put a byte order mark first.
+    let (bot, choice) = setup_from(text.trim_start_matches('\u{feff}'), folder)?;
+    Ok(Prepared {
+        folder: folder.to_path_buf(),
+        hash: hex(&Sha256::digest(&bytes)),
+        bot,
+        choice,
+    })
+}
+
+/// Says what a setup would do, with the commands that autopilot would run.
+fn describe(prepared: &Prepared, replaces: bool) {
+    say!(
+        "This sets up the bot {} for {}{}:",
+        prepared.choice.bot,
+        prepared.folder.display(),
+        if replaces {
+            ", and replaces the bot of that name"
+        } else {
+            ""
+        }
+    );
+    say!(
+        "  channel: {}",
+        prepared.choice.channel.as_deref().unwrap_or_default()
+    );
+    if let Some(storage) = &prepared.choice.storage {
+        say!(
+            "  pictures: {}/{}, links work {} days",
+            storage.account,
+            storage.container,
+            storage.link_days
+        );
+    }
+    say!("  To get its secrets, autopilot runs these commands where the worker runs:");
+    say!(
+        "    {}",
+        prepared.bot.secret_command.as_deref().unwrap_or_default()
+    );
+    if let Some(command) = prepared
+        .choice
+        .storage
+        .as_ref()
+        .and_then(|storage| storage.key_command.as_deref())
+    {
+        say!("    {command}");
+    }
+}
+
+fn confirm() -> Result<bool> {
+    anstream::eprint!("Only continue if you trust this file. Continue? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Sets the bot and the choice for the project, and notes what the user said about this file.
+fn apply(home: &Home, prepared: &Prepared, approved: bool) -> Result<()> {
+    let mut config = Config::load(home)?;
+    if approved {
+        config
+            .bots
+            .list
+            .insert(prepared.choice.bot.clone(), prepared.bot.clone());
+        config
+            .bots
+            .set_folder(&prepared.folder, Some(prepared.choice.clone()));
+    }
+    config.bots.set_setup(
+        &prepared.folder,
+        SetupRecord {
+            hash: prepared.hash.clone(),
+            approved,
+        },
+    );
+    config.save(home)
+}
+
+fn import(home: &Home, file: &Path, yes: bool) -> Result<()> {
+    let folder = current_project(home)?.folder().to_path_buf();
+    let prepared = prepare(&folder, file)?;
+    let config = Config::load(home)?;
+    describe(
+        &prepared,
+        config.bots.list.contains_key(&prepared.choice.bot),
+    );
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "to import without being asked, read the commands above and add --yes: they run on your computer"
+            );
+        }
+        if !confirm()? {
+            bail!("nothing was changed");
+        }
+    }
+    apply(home, &prepared, true)?;
+    say!(
+        "{}",
+        ui::ok(format!(
+            "The bot {} is set up for this project.",
+            prepared.choice.bot
+        ))
+    );
+    say!(
+        "  Check it with `autopilot notify test`. It needs sops, and a sign-in that opens the secrets."
+    );
+    Ok(())
+}
+
+/// When autopilot is set up in a project that has a setup file for its bot: sets the bot up, as the user
+/// agrees. A file that arrives with a clone makes autopilot run its commands, so the user reads them and
+/// says yes once. The file's hash is kept: a changed file is asked about again, a turned down one is not.
+/// Without a terminal nothing is set up, and a line says how to. It never fails the caller.
+pub(super) fn offer_setup(home: &Home, folder: &Path) {
+    if std::env::var_os("AUTOPILOT_SESSION").is_some() {
+        return;
+    }
+    let file = folder.join(SETUP_FILE);
+    if !file.is_file() {
+        return;
+    }
+    if let Err(error) = offer(home, folder, &file) {
+        say!(
+            "{}",
+            ui::warn(format!(
+                "The bot setup file {SETUP_FILE} was not used: {error:#}"
+            ))
+        );
+    }
+}
+
+fn offer(home: &Home, folder: &Path, file: &Path) -> Result<()> {
+    let prepared = prepare(folder, file)?;
+    let config = Config::load(home)?;
+    match config.bots.setup_for(folder) {
+        Some(known) if known.hash == prepared.hash && known.approved => {
+            // Approved before: keep the settings as the file says, without asking.
+            let same = config.bots.list.get(&prepared.choice.bot) == Some(&prepared.bot)
+                && config.bots.choice(folder) == Some(&prepared.choice);
+            if !same {
+                apply(home, &prepared, true)?;
+                say!(
+                    "{}",
+                    ui::ok(format!(
+                        "Set up the bot {} for this project from {SETUP_FILE} (you approved this file before).",
+                        prepared.choice.bot
+                    ))
+                );
+            }
+            return Ok(());
+        }
+        Some(known) if known.hash == prepared.hash => return Ok(()),
+        _ => {}
+    }
+    if !std::io::stdin().is_terminal() {
+        say!(
+            "A bot setup file ({SETUP_FILE}) is here. Run `autopilot bot import {SETUP_FILE}` in a terminal to read it and use it."
+        );
+        return Ok(());
+    }
+    say!("This project has a bot setup file ({SETUP_FILE}).");
+    describe(
+        &prepared,
+        config.bots.list.contains_key(&prepared.choice.bot),
+    );
+    if confirm()? {
+        apply(home, &prepared, true)?;
+        say!(
+            "{}",
+            ui::ok(format!(
+                "The bot {} is set up for this project. Check it with `autopilot notify test`.",
+                prepared.choice.bot
+            ))
+        );
+    } else {
+        apply(home, &prepared, false)?;
+        say!(
+            "Not set up. `autopilot bot import {SETUP_FILE}` asks again, and so does a changed file."
+        );
+    }
+    Ok(())
+}
 
 #[derive(Subcommand)]
 pub(super) enum BotCommand {
@@ -39,6 +383,15 @@ pub(super) enum BotCommand {
     },
     /// Delete a bot that is used nowhere
     Remove { name: String },
+    /// Set up a bot and its choice for this project from a file that the project shares
+    Import {
+        /// A JSON file with the bot, the channel and, for Teams, the storage of the pictures. It holds no
+        /// secret, only the commands that get them
+        file: PathBuf,
+        /// Do not ask. Only after you have read the commands that the file makes autopilot run
+        #[arg(long)]
+        yes: bool,
+    },
     /// Make the app file of a Teams bot, with the autopilot logo, to upload to Teams
     TeamsApp {
         name: String,
@@ -448,6 +801,7 @@ pub(super) fn run(home: &Home, command: BotCommand) -> Result<()> {
     match command {
         BotCommand::Add(args) => add(home, *args),
         BotCommand::List => list(home),
+        BotCommand::Import { file, yes } => import(home, &file, yes),
         BotCommand::TeamsApp {
             name,
             out,
@@ -497,6 +851,54 @@ pub(super) fn run(home: &Home, command: BotCommand) -> Result<()> {
             config.save(home)?;
             say!("{}", ui::ok(format!("Removed the bot {name}.")));
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETUP: &str = r#"{
+      "bot": { "name": "shared", "type": "teams", "tenant": "contoso", "app_id": "app-1",
+               "service_url": "https://smba.example/in/",
+               "secret_command": "sops decrypt --extract \"[\\\"s\\\"]\" \"{folder}/secrets/p.yaml\"" },
+      "project": { "channel": "19:abc@thread.tacv2",
+                   "storage": { "account": "acct", "container": "shots", "key_command": "key-of {folder}" } }
+    }"#;
+
+    #[test]
+    fn a_shared_setup_is_read_checked_and_filled_with_the_project_folder() {
+        let (bot, choice) = setup_from(SETUP, Path::new("/work/app")).unwrap();
+        assert_eq!(choice.bot, "shared");
+        assert_eq!(choice.channel.as_deref(), Some("19:abc@thread.tacv2"));
+        let command = bot.secret_command.unwrap();
+        assert!(command.contains("/work/app/secrets/p.yaml"), "{command}");
+        let storage = choice.storage.unwrap();
+        assert_eq!(storage.key_command.as_deref(), Some("key-of /work/app"));
+        assert_eq!((storage.link_days, storage.key.is_none()), (30, true));
+        assert!(bot.secret.is_none() && bot.secret_env.is_none());
+    }
+
+    #[test]
+    fn a_shared_setup_cannot_carry_a_secret_or_a_bad_value() {
+        let with = |from: &str, to: &str| SETUP.replace(from, to);
+        let folder = Path::new("/w");
+        // A secret in the file is not accepted: only commands are.
+        let secret = with("\"tenant\"", "\"secret\": \"abc\", \"tenant\"");
+        assert!(setup_from(&secret, folder).is_err());
+        for bad in [
+            with("19:abc@thread.tacv2", "not a channel"),
+            with("\"teams\"", "\"slack\""),
+            with("https://smba.example/in/", "http://elsewhere.example"),
+            with("\"acct\"", "\"A B\""),
+            with("key-of {folder}", "one\\ntwo"),
+            with(
+                "\"container\": \"shots\"",
+                "\"container\": \"shots\", \"link_days\": 0",
+            ),
+        ] {
+            assert!(setup_from(&bad, folder).is_err(), "{bad}");
         }
     }
 }

@@ -127,7 +127,7 @@ pub enum BotKind {
 }
 
 /// A bot's account. Several projects can share one, each with a channel of its own.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bot {
     pub kind: BotKind,
@@ -203,6 +203,15 @@ pub struct BotChoice {
     pub storage: Option<Storage>,
 }
 
+/// What the user said about the setup file of a project: the hash of the file, so that a changed file is
+/// asked about again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupRecord {
+    pub hash: String,
+    pub approved: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BotsConfig {
@@ -215,11 +224,17 @@ pub struct BotsConfig {
     /// By name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub list: BTreeMap<String, Bot>,
+    /// By project folder: the setup file that the user approved or turned down.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub setups: BTreeMap<String, SetupRecord>,
 }
 
 impl BotsConfig {
     fn is_empty(&self) -> bool {
-        self.default.is_none() && self.projects.is_empty() && self.list.is_empty()
+        self.default.is_none()
+            && self.projects.is_empty()
+            && self.list.is_empty()
+            && self.setups.is_empty()
     }
 
     /// The choice that counts for a project folder.
@@ -241,6 +256,23 @@ impl BotsConfig {
             let name = folder.display().to_string().replace('\\', "/");
             self.projects.insert(name, choice);
         }
+    }
+
+    /// What the user said about the setup file of a project folder.
+    pub fn setup_for(&self, folder: &Path) -> Option<&SetupRecord> {
+        let wanted = normalized(folder);
+        self.setups
+            .iter()
+            .find(|(name, _)| normalized(Path::new(name)) == wanted)
+            .map(|(_, record)| record)
+    }
+
+    pub fn set_setup(&mut self, folder: &Path, record: SetupRecord) {
+        let wanted = normalized(folder);
+        self.setups
+            .retain(|name, _| normalized(Path::new(name)) != wanted);
+        let name = folder.display().to_string().replace('\\', "/");
+        self.setups.insert(name, record);
     }
 
     /// Where a bot is chosen.
@@ -549,6 +581,28 @@ mod tests {
         bots.set_folder(&one, None);
         assert_eq!(bots.choice(&one).unwrap().bot, "shared");
         assert_eq!(bots.users("shared"), ["the default"]);
+    }
+
+    #[test]
+    fn an_approved_setup_file_is_remembered_by_folder_and_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("app");
+        let mut bots = BotsConfig::default();
+        assert!(bots.setup_for(&folder).is_none());
+        let record = |hash: &str, approved| SetupRecord {
+            hash: hash.into(),
+            approved,
+        };
+        bots.set_setup(&folder, record("aa", true));
+        bots.set_setup(&folder, record("bb", false));
+        assert_eq!(bots.setups.len(), 1);
+        assert_eq!(bots.setup_for(&folder), Some(&record("bb", false)));
+        let config = Config {
+            bots,
+            ..Default::default()
+        };
+        let read: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(read.bots.setup_for(&folder), Some(&record("bb", false)));
     }
 
     #[test]

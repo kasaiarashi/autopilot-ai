@@ -173,6 +173,7 @@ impl Shared {
                 scratch: &scratch,
                 pictures: pictures.as_deref(),
                 sent: &self.dir.root().join("pictures-sent.json"),
+                who: self.notifier.who(),
             },
             note,
         )?;

@@ -5,6 +5,7 @@
 use crate::azure::{self, Container};
 use crate::bot::{self, Sender};
 use crate::store::{BotKind, Config, NO_BOT};
+use crate::who::Who;
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ const MAX_LINE_CHARS: usize = 600;
 const MAX_TITLE_CHARS: usize = 140;
 /// ntfy turns a message over 4096 bytes into an attachment.
 const NTFY_MAX_BYTES: usize = 3500;
+/// The ids of the elements of a Teams card that say who sent it.
+const FOOTER: &str = "autopilot-footer";
+const SENDER: &str = "autopilot-sender";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -79,6 +83,13 @@ impl Channel {
     /// The body of the request. `topic` is used by ntfy only. A bot's message has the form of its
     /// service's webhook.
     pub fn payload(self, note: &Note, topic: &str) -> Value {
+        self.payload_by(note, topic, None)
+    }
+
+    /// As `payload`, with the developer who sends the note: a line at the end of the note. Teams has no
+    /// field for data of our own in a message, so a card also holds a hidden element, `autopilot-sender`,
+    /// that a program can read.
+    pub fn payload_by(self, note: &Note, topic: &str, who: Option<&Who>) -> Value {
         let title = clip(
             &format!("{} {}", note.level.icon(), note.title),
             MAX_TITLE_CHARS,
@@ -101,6 +112,9 @@ impl Channel {
                     message.truncate(end);
                     message.push('…');
                 }
+                if let Some(who) = who {
+                    message.push_str(&format!("\n— {}", who.line()));
+                }
                 json!({
                     "topic": topic,
                     "title": title,
@@ -117,6 +131,15 @@ impl Channel {
                         .iter()
                         .map(|line| json!({ "type": "TextBlock", "text": line, "wrap": true })),
                 );
+                if let Some(who) = who {
+                    body.push(json!({
+                        "type": "TextBlock", "id": FOOTER, "text": format!("Sent by {}", who.line()),
+                        "size": "Small", "isSubtle": true, "wrap": true, "spacing": "Medium"
+                    }));
+                    body.push(json!({
+                        "type": "TextBlock", "id": SENDER, "isVisible": false, "text": who.json().to_string()
+                    }));
+                }
                 json!({
                     "type": "message",
                     "attachments": [{
@@ -141,6 +164,12 @@ impl Channel {
                         "text": { "type": "mrkdwn", "text": slack_escape(line) }
                     })
                 }));
+                if let Some(who) = who {
+                    blocks.push(json!({
+                        "type": "context",
+                        "elements": [{ "type": "mrkdwn", "text": slack_escape(&format!("Sent by {}", who.line())) }]
+                    }));
+                }
                 json!({ "text": slack_escape(&title), "blocks": blocks })
             }
         }
@@ -189,6 +218,7 @@ struct Target {
 #[derive(Debug, Clone, Default)]
 pub struct Notifier {
     targets: Vec<Target>,
+    who: Option<Who>,
 }
 
 impl Notifier {
@@ -229,7 +259,15 @@ impl Notifier {
         })
         .chain(chosen_bot(config, folder))
         .collect();
-        Self { targets }
+        Self {
+            targets,
+            who: crate::who::find(folder),
+        }
+    }
+
+    /// The developer who sends the notes.
+    pub fn who(&self) -> Option<&Who> {
+        self.who.as_ref()
     }
 
     /// Why a chosen bot cannot send, or cannot send pictures.
@@ -283,7 +321,7 @@ impl Notifier {
         let mut results = Vec::new();
         for target in &self.targets {
             let mut left_out = Vec::new();
-            let sent = deliver(target, note, pictures, &mut left_out);
+            let sent = deliver(target, note, pictures, self.who.as_ref(), &mut left_out);
             results.push((target.channel, sent));
             results.extend(left_out.into_iter().map(|why| (target.channel, Err(why))));
         }
@@ -363,13 +401,22 @@ fn show(message: &mut Value, pictures: &[(String, String)]) {
     let card = &mut message["attachments"][0]["content"];
     card["msteams"] = json!({ "width": "Full" });
     if let Some(body) = card["body"].as_array_mut() {
-        body.extend(pictures.iter().map(|(name, link)| {
-            json!({
-                "type": "Image", "url": link, "altText": name, "size": "Stretch",
-                "spacing": "Medium",
-                "selectAction": { "type": "Action.OpenUrl", "url": link },
+        // Before the line that says who sent the note, which stays last.
+        let at = body
+            .iter()
+            .position(|element| element["id"] == FOOTER)
+            .unwrap_or(body.len());
+        let images: Vec<Value> = pictures
+            .iter()
+            .map(|(name, link)| {
+                json!({
+                    "type": "Image", "url": link, "altText": name, "size": "Stretch",
+                    "spacing": "Medium",
+                    "selectAction": { "type": "Action.OpenUrl", "url": link },
+                })
             })
-        }));
+            .collect();
+        body.splice(at..at, images);
     }
 }
 
@@ -377,6 +424,7 @@ fn deliver(
     target: &Target,
     note: &Note,
     pictures: &[PathBuf],
+    who: Option<&Who>,
     left_out: &mut Vec<String>,
 ) -> Result<(), String> {
     match &target.route {
@@ -385,7 +433,7 @@ fn deliver(
                 Channel::Ntfy => split_topic(url),
                 _ => (url.clone(), String::new()),
             };
-            let payload = target.channel.payload(note, &topic);
+            let payload = target.channel.payload_by(note, &topic, who);
             post(&url, token.as_deref(), &Body::Json(payload.to_string())).map(drop)
         }
         Route::Bot(Err(why)) => Err(why.clone()),
@@ -405,7 +453,7 @@ fn deliver(
                 .ok()
                 .and_then(|answer| answer["access_token"].as_str().map(str::to_string))
                 .ok_or("the bot could not sign in: the answer held no token")?;
-            let mut message = target.channel.payload(note, "");
+            let mut message = target.channel.payload_by(note, "", who);
             match storage {
                 Some(Ok(container)) => show(&mut message, &upload(container, pictures, left_out)),
                 Some(Err(why)) if !pictures.is_empty() => {
@@ -421,8 +469,13 @@ fn deliver(
             token,
             channel,
         })) => {
-            let mut payload = target.channel.payload(note, "");
+            let mut payload = target.channel.payload_by(note, "", who);
             payload["channel"] = json!(channel);
+            // Slack keeps data of our own with a message.
+            if let Some(who) = who {
+                payload["metadata"] =
+                    json!({ "event_type": "autopilot_note", "event_payload": who.json() });
+            }
             let answer = post(url, Some(token), &Body::Json(payload.to_string()))?;
             // Slack answers 200 to a message that it refuses too.
             if serde_json::from_str::<Value>(&answer).is_ok_and(|answer| answer["ok"] == true) {
@@ -507,6 +560,73 @@ mod tests {
             title: "Done <!channel>".into(),
             lines: vec!["a".repeat(5000); 100],
         }
+    }
+
+    #[test]
+    fn a_note_says_who_sent_it_where_the_service_has_room_for_it() {
+        let who = Who {
+            name: "Ada <b>Lovelace</b>".into(),
+            email: "ada@example.com".into(),
+            host: "PC-1".into(),
+        };
+        let short = Note {
+            level: Level::Info,
+            title: "t".into(),
+            lines: vec!["line".into()],
+        };
+        let teams = Channel::Teams.payload_by(&short, "", Some(&who));
+        let body = teams["attachments"][0]["content"]["body"]
+            .as_array()
+            .unwrap();
+        let (footer, hidden) = (&body[body.len() - 2], &body[body.len() - 1]);
+        assert_eq!(footer["id"], FOOTER);
+        assert_eq!(
+            footer["text"],
+            "Sent by Ada <b>Lovelace</b> (ada@example.com)"
+        );
+        assert_eq!(hidden["id"], SENDER);
+        assert_eq!(hidden["isVisible"], false);
+        let read: Value = serde_json::from_str(hidden["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            (read["email"].as_str(), read["host"].as_str()),
+            (Some("ada@example.com"), Some("PC-1"))
+        );
+        let slack = Channel::Slack.payload_by(&short, "", Some(&who));
+        let last = slack["blocks"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["type"], "context");
+        assert!(!last.to_string().contains("<b>"), "{last}");
+        let ntfy = Channel::Ntfy.payload_by(&short, "t", Some(&who));
+        assert!(
+            ntfy["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("(ada@example.com)")
+        );
+        // A long note keeps the line that says who sent it.
+        let long = Channel::Ntfy.payload_by(&note(), "t", Some(&who));
+        assert!(
+            long["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("(ada@example.com)")
+        );
+        // Nobody is named: nothing is added.
+        let plain = Channel::Teams.payload_by(&short, "", None);
+        assert_eq!(
+            plain["attachments"][0]["content"]["body"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // The pictures of a card go before the line that says who sent it.
+        let mut card = teams.clone();
+        show(&mut card, &[("a.png".into(), "https://x/a".into())]);
+        let body = card["attachments"][0]["content"]["body"]
+            .as_array()
+            .unwrap();
+        assert_eq!(body[body.len() - 3]["type"], "Image");
+        assert_eq!(body[body.len() - 2]["id"], FOOTER);
     }
 
     #[test]

@@ -11,7 +11,7 @@ mod queue;
 
 pub use config::{
     BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CleanupConfig, Config, NO_BOT,
-    NotifyConfig, Permissions, SessionConfig, Storage, WorkerTiming,
+    NotifyConfig, Permissions, SessionConfig, SetupRecord, Storage, WorkerTiming,
 };
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,

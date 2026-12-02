@@ -167,6 +167,7 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     if !workdir.is_dir() {
         bail!("the working directory {} does not exist", workdir.display());
     }
+    super::bot::offer_setup(home, &workdir);
     let project = Project::new(&workdir);
     let config = Config::for_project(home, &project)?;
     if plan.roles.default.agent.is_none() {

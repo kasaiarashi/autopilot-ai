@@ -358,7 +358,40 @@ autopilot notify test                            # run it in the project folder
 
 The public addresses are used unless you give `--service-url` (such as a regional or government cloud address) or `--login-url`.
 
-**Pictures in Teams.** A Teams bot cannot upload files to a channel. So it puts each picture into a **private** Azure Blob container of yours, and the note's card shows it through a link that can only read that picture:
+**Who sent a note.** Every note says which developer's computer sent it, so that it can be traced back: the name
+and the email, as a line at the end (`Sent by Ada Lovelace (ada@example.com)`). They come from the variables
+`AUTOPILOT_DEVELOPER_NAME` and `AUTOPILOT_DEVELOPER_EMAIL`, else from `git config user.name` and `user.email` of
+the project, else from the sign-in of the Azure CLI. Teams has no field for data of our own in a message, so a
+card also holds a hidden element, `autopilot-sender`, with the name, email and computer as JSON, that a program can read
+from the message. A Slack bot puts them in the message's `metadata` (`autopilot_note`), a notify command gets them
+as `developer` in the note file, and ntfy gets the line at the end.
+
+**Sharing a setup with a team.** A project can keep the setup of its bot in `autopilot-bot.json` in the project
+folder. It holds no secret, only the commands that get them:
+
+```json
+{
+  "bot": { "name": "autopilot", "type": "teams", "tenant": "<tenant id>", "app_id": "<app id>",
+           "secret_command": "sops decrypt --extract '[\"bot_secret\"]' \"{folder}/secrets/project.sops.yaml\"" },
+  "project": { "channel": "<channel link or id>",
+               "storage": { "account": "<account>", "container": "<container>",
+                            "key_command": "sops decrypt --extract '[\"storage_key\"]' \"{folder}/secrets/project.sops.yaml\"" } }
+}
+```
+
+`{folder}` is the project folder of whoever uses the file. When you run `autopilot init` or `autopilot job create` in
+that project, or `autopilot bot import autopilot-bot.json`, autopilot shows the channel and **the commands that it
+will run**, and asks once. If you say yes, it sets up the bot and the choice for the project in **your own** settings.
+With `sops` and a sign-in that opens the secrets, that is all.
+
+- A file that comes with a clone makes autopilot run commands, so it never does this on its own. It remembers the file
+  by its hash: the same file you approved is kept in place without a question, a changed file is asked about again, and
+  one you turned down is left alone.
+- Without a terminal (a script, a session of an agent) nothing is set up, and a line says how to. `bot import --yes`
+  skips the question, for a script that you have read.
+- Put `autopilot-bot.json` among the files that sessions may not change (`protected` in the policy of the project).
+
+**Pictures in Teams.****Pictures in Teams.** A Teams bot cannot upload files to a channel. So it puts each picture into a **private** Azure Blob container of yours, and the note's card shows it through a link that can only read that picture:
 
 ```sh
 autopilot bot add company --type teams --tenant <tenant id> --app-id <app id> --channel "<link>" \

@@ -13,4 +13,5 @@ pub mod perforce;
 pub mod store;
 pub mod teams_app;
 pub mod ui;
+pub mod who;
 pub mod worker;

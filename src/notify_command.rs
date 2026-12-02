@@ -3,6 +3,7 @@
 
 use crate::notify::{Level, Note};
 use crate::store::{self, NotifyConfig};
+use crate::who::Who;
 use crate::worker::process::{self, Output};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,8 @@ pub struct Call<'a> {
     pub pictures: Option<&'a Path>,
     /// Where it is kept which pictures went out.
     pub sent: &'a Path,
+    /// The developer who sends the note.
+    pub who: Option<&'a Who>,
 }
 
 fn find(folder: &Path, depth: u32, found: &mut Vec<(std::time::SystemTime, String, PathBuf)>) {
@@ -147,6 +150,7 @@ pub fn send(call: &Call, note: &Note) -> Result<usize> {
             "lines": note.lines,
             "pictures": copies,
             "picture_folder": outbox,
+            "developer": call.who.map(Who::json),
         }),
     )?;
     let output = call.scratch.join("note-command.out");
@@ -210,6 +214,7 @@ mod tests {
                     scratch: &scratch,
                     pictures: Some(&pictures),
                     sent: &sent,
+                    who: None,
                 },
                 &note,
             )

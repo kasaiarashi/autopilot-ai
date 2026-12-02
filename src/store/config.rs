@@ -49,6 +49,9 @@ pub struct Config {
     pub policy: Policy,
     pub cleanup: CleanupConfig,
     pub worker: WorkerTiming,
+    /// Install a newer release by itself, at most once a day, before a command runs. Only your own
+    /// settings may set it: a project must not change the program.
+    pub auto_update: bool,
     /// Run everything that a worker starts at low CPU and GPU priority (Windows).
     pub low_priority: bool,
     /// Changes to built-in agents, and user-defined agents.
@@ -316,6 +319,8 @@ pub struct NotifyConfig {
     /// Pictures go out at most this often.
     pub picture_hours: u64,
     pub max_pictures: u32,
+    /// A pop-up on this computer when a task is blocked, a job needs you or fails, or an agent reaches a usage limit.
+    pub desktop: bool,
 }
 
 impl Default for NotifyConfig {
@@ -330,6 +335,7 @@ impl Default for NotifyConfig {
             picture_dir: None,
             picture_hours: 4,
             max_pictures: 2,
+            desktop: true,
         }
     }
 }
@@ -475,7 +481,7 @@ fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
             );
         }
     }
-    let found = if let Some(key) = ["agents", "session", "bots"]
+    let found = if let Some(key) = ["agents", "session", "bots", "auto_update"]
         .iter()
         .find(|key| table.contains_key(**key))
     {

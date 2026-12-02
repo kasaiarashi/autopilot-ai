@@ -181,7 +181,18 @@ impl Shared {
         Ok(())
     }
 
+    /// A pop-up on this computer, for what needs the user. Not a note: it goes to no channel.
+    pub fn alert(&self, title: &str, body: &str) {
+        if crate::desktop::enabled(self.config.notify.desktop) {
+            crate::desktop::show(&format!("{}: {title}", self.job.title), body);
+        }
+    }
+
     pub fn notify_blocked(&self, task: &Task) {
+        self.alert(
+            &format!("task {} is blocked", task.id),
+            &format!("{}. {}", task.title, task.result),
+        );
         self.notify(
             Level::Warning,
             &format!("task {} is blocked", task.id),
@@ -337,6 +348,7 @@ impl Shared {
             &format!("task {id}: {event}"),
             vec![why.to_string()],
         );
+        self.alert(&format!("task {id} is blocked"), why);
         Ok(())
     }
 

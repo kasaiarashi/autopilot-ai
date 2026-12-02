@@ -854,7 +854,7 @@ impl Rig {
         config.push_str(extra);
         fs::write(home.join("config.toml"), config).unwrap();
         Self {
-            environment: Vec::new(),
+            environment: vec![("AUTOPILOT_DESKTOP", "off".to_string())],
             _root: root,
             home,
             project,
@@ -887,6 +887,7 @@ impl Rig {
         fs::create_dir_all(&root).unwrap();
         let text = |path: PathBuf| path.display().to_string();
         self.environment = vec![
+            ("AUTOPILOT_DESKTOP", "off".into()),
             ("P4PORT", format!("rsh:{server} -r {} -i", root.display())),
             ("P4USER", "tester".into()),
             ("P4CLIENT", "sandbox".into()),

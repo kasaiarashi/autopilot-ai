@@ -35,6 +35,7 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 
 # [notify]
 # heartbeat_minutes = 30
+# desktop = true
 
 # Safeguards for every job. They can run commands, so they count only after `autopilot trust`.
 # [policy]
@@ -176,8 +177,14 @@ impl Project {
             _ => key.replace('-', "_"),
         };
         let section = match key {
-            "heartbeat-minutes" | "teams-webhook" | "slack-webhook" | "ntfy-url" | "ntfy-token"
-            | "notify-command" | "picture-dir" => Some("notify"),
+            "heartbeat-minutes"
+            | "desktop-notifications"
+            | "teams-webhook"
+            | "slack-webhook"
+            | "ntfy-url"
+            | "ntfy-token"
+            | "notify-command"
+            | "picture-dir" => Some("notify"),
             "keep-sessions" | "log-days" | "job-days" | "max-transcript-mb" | "notes-max-kb"
             | "temp-days" => Some("cleanup"),
             _ => None,

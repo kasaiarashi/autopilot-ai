@@ -6,6 +6,7 @@ pub mod board;
 pub mod bot;
 pub mod cleanup;
 pub mod cli;
+pub mod desktop;
 pub mod git;
 pub mod integrate;
 pub mod notify;

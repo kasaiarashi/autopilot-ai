@@ -17,6 +17,10 @@ const RELEASES: &str = "https://github.com/kasaiarashi/autopilot-ai/releases";
 const RELEASES_VARIABLE: &str = "AUTOPILOT_RELEASES";
 const TIMEOUT: Duration = Duration::from_secs(300);
 const LARGEST_DOWNLOAD: u64 = 200 * 1024 * 1024;
+/// The look for a new release that a command makes by itself must not hold the command back.
+const AUTO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hours between two looks.
+const AUTO_HOURS: i64 = 24;
 
 pub struct Options {
     /// Only say whether there is a newer release.
@@ -73,9 +77,9 @@ fn releases() -> Result<String> {
     Ok(base.trim_end_matches('/').to_string())
 }
 
-fn web(follow: bool) -> ureq::Agent {
+fn web(follow: bool, timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
         .max_redirects(if follow { 10 } else { 0 })
         .max_redirects_will_error(follow)
         .http_status_as_error(false)
@@ -85,8 +89,8 @@ fn web(follow: bool) -> ureq::Agent {
 }
 
 /// The tag of the latest release: the address that `/latest` forwards to ends with it.
-fn latest(base: &str) -> Result<String> {
-    let response = web(false)
+fn latest(base: &str, timeout: Duration) -> Result<String> {
+    let response = web(false, timeout)
         .get(format!("{base}/latest"))
         .call()
         .with_context(|| format!("cannot reach {base}"))?;
@@ -106,7 +110,7 @@ fn latest(base: &str) -> Result<String> {
 }
 
 fn download(address: &str) -> Result<Vec<u8>> {
-    let mut response = web(true)
+    let mut response = web(true, TIMEOUT)
         .get(address)
         .call()
         .with_context(|| format!("cannot download {address}"))?;
@@ -264,7 +268,7 @@ pub fn update(home: &Home, options: Options) -> Result<()> {
     let base = releases()?;
     let tag = match &options.version {
         Some(tag) => format!("v{}", tag.trim_start_matches('v')),
-        None => latest(&base)?,
+        None => latest(&base, TIMEOUT)?,
     };
     let wanted = numbers(&tag)?;
     let version = tag.trim_start_matches('v');
@@ -343,6 +347,58 @@ pub fn update(home: &Home, options: Options) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// When `auto_update` is set: at most once a day, installs a newer release before the command runs. A
+/// failure only warns. The command that is running goes on with the old program; the next one has the
+/// new. The look is noted before it is made, so a computer with no network is not asked at every command.
+pub fn auto(home: &Home, config: &Config) {
+    let off = std::env::var("AUTOPILOT_AUTO_UPDATE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false"
+        )
+    });
+    if !config.auto_update || off || std::env::var_os("AUTOPILOT_SESSION").is_some() {
+        return;
+    }
+    let stamp = home.root().join("update-check");
+    let now = chrono::Utc::now().timestamp();
+    let last = std::fs::read_to_string(&stamp)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if now - last < AUTO_HOURS * 3600 {
+        return;
+    }
+    let _ = store::write_atomic(&stamp, &now.to_string());
+    let result = releases().and_then(|base| {
+        let tag = latest(&base, AUTO_TIMEOUT)?;
+        if numbers(&tag)? <= numbers(CURRENT)? {
+            return Ok(false);
+        }
+        say!(
+            "Auto-update: version {} is out. Installing it…",
+            tag.trim_start_matches('v')
+        );
+        update(
+            home,
+            Options {
+                check: false,
+                version: Some(tag),
+                force: false,
+            },
+        )?;
+        Ok(true)
+    });
+    if let Err(error) = result {
+        say!(
+            "{}",
+            ui::warn(format!(
+                "Auto-update failed: {error:#}. Try `autopilot update`, or turn it off with `autopilot config set auto-update false`."
+            ))
+        );
+    }
 }
 
 #[cfg(test)]

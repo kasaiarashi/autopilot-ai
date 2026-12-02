@@ -41,6 +41,7 @@ You need at least one supported agent CLI, installed and signed in.
 ```sh
 autopilot update --check   # is there a newer release?
 autopilot update           # install the latest one
+autopilot config set auto-update true   # or install a newer release by itself, once a day
 ```
 
 Nothing is replaced unless the download matches its checksum, reports the version asked for, and **can read your settings** (run it in your project folder, so that the project's settings are checked too). `--version v0.2.1` picks a release; `--force` installs the same or an older one. Installed skills are renewed. A worker that is running keeps the old version until it restarts, so between tasks run `autopilot pause`, wait for it to end, then `autopilot resume`. `AUTOPILOT_RELEASES` names a mirror (`https` only).
@@ -288,6 +289,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | Command | Purpose |
 |---|---|
 | `autopilot init` | Create `.autopilot/` in a project. |
+| `autopilot about` | Show the version, the author and the repository link. |
 | `autopilot update [--check]` | Install the latest release, or only look for one. |
 | `autopilot job create --from plan.json [--start] [--worktree]` | Create a job. `autopilot schema` prints an example plan. |
 | `autopilot status [--all] [--watch]` | How far the job is. Tasks are shown in separate sections: being delivered, open in the order they run, blocked, and done with the newest first. A long section shows its first few. |
@@ -353,6 +355,16 @@ autopilot config set ntfy-token -        # only for a protected topic
 autopilot config set heartbeat-minutes 15
 autopilot notify test
 ```
+
+### Desktop pop-ups
+
+When a task is blocked, a job needs your input or fails, or an agent reaches a usage limit, the worker also shows a pop-up on the computer where it runs (a Windows toast, a macOS notification, or `notify-send` on Linux). It is on by default and sends nothing anywhere.
+
+```sh
+autopilot config set desktop-notifications false   # turn it off
+```
+
+`AUTOPILOT_DESKTOP=off` turns it off for one run.
 
 `AUTOPILOT_TEAMS_WEBHOOK`, `AUTOPILOT_SLACK_WEBHOOK`, `AUTOPILOT_NTFY_URL` and `AUTOPILOT_NTFY_TOKEN` override the config file. The worker keeps these secrets out of job folders and logs and removes the variables from agent sessions. An agent with full permissions can still read your files, including `config.toml`.
 

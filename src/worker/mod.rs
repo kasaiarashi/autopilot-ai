@@ -974,7 +974,11 @@ impl Worker {
         shared.notify(
             Level::Warning,
             &format!("{agent} reached a usage limit"),
-            vec![line, next],
+            vec![line.clone(), next.clone()],
+        );
+        shared.alert(
+            &format!("{agent} reached a usage limit"),
+            &format!("{line} {next}"),
         );
         Ok(None)
     }
@@ -1093,6 +1097,11 @@ impl Worker {
         self.set_status(finish.status, "")?;
         shared.log(&format!("{}: {}", finish.status.label(), finish.message));
         shared.notify(level, finish.status.label(), lines);
+        match finish.status {
+            JobStatus::NeedsInput => shared.alert("needs your input", &finish.message),
+            JobStatus::Failed => shared.alert("failed", &finish.message),
+            _ => {}
+        }
         // After the last note, which may still need files from it.
         if finish.status == JobStatus::Completed
             && let Err(error) = cleanup::remove_temp(&shared.job)

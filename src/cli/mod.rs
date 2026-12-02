@@ -78,6 +78,8 @@ enum Command {
     },
     /// Check the installed agents, the skill files and the settings
     Doctor,
+    /// Show the version, the author and the repository
+    About,
     /// Show or change settings
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -287,7 +289,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, keep-sessions, log-days, job-days or max-transcript-mb
+    /// fallback-agents, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -561,6 +563,14 @@ enum NotifyCommand {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::resolve()?;
+    // Not for the worker, the sessions' own commands, or `update` itself.
+    if !matches!(
+        cli.command,
+        Command::Update { .. } | Command::Run(_) | Command::Review(_) | Command::P4(_)
+    ) && let Ok(config) = Config::load(&home)
+    {
+        update::auto(&home, &config);
+    }
     match cli.command {
         Command::Init => {
             refuse_inside_session("set up a project")?;
@@ -628,6 +638,14 @@ pub fn run() -> Result<()> {
             )
         }
         Command::Doctor => doctor(&home),
+        Command::About => {
+            say!("autopilot {}", env!("CARGO_PKG_VERSION"));
+            say!("{}", env!("CARGO_PKG_DESCRIPTION"));
+            say!("Author:     {}", env!("CARGO_PKG_AUTHORS"));
+            say!("Repository: {}", env!("CARGO_PKG_REPOSITORY"));
+            say!("License:    {}", env!("CARGO_PKG_LICENSE"));
+            Ok(())
+        }
         Command::Config(command) => config(&home, command),
         Command::Integrate(args) => integrate_command(&home, args),
         Command::Schema => {
@@ -1562,6 +1580,9 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
         config.save(home)?;
         home.config_file()
     } else if in_project {
+        if key == "auto-update" {
+            bail!("auto-update is only in your own settings: leave out --project");
+        }
         let project = current_project(home)?;
         if project.is_home(home) {
             bail!("this folder has no project settings of its own");
@@ -1678,6 +1699,20 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
                 agents::find(config, name)?;
             }
             config.default_agent = value;
+        }
+        "auto-update" => {
+            config.auto_update = match value.as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => bail!("auto-update is true or false"),
+            }
+        }
+        "desktop-notifications" => {
+            config.notify.desktop = match value.as_deref() {
+                None | Some("true") => true,
+                Some("false") => false,
+                Some(_) => bail!("desktop-notifications is true or false"),
+            }
         }
         "heartbeat-minutes" => {
             config.notify.heartbeat_minutes = match value {

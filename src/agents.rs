@@ -1,6 +1,6 @@
 //! Agent adapters. Each agent CLI is described by data (`agents/*.toml`), so a new CLI needs no code.
 
-use crate::store::Config;
+use crate::store::{CLAUDE, CLAUDE_API, Config};
 use crate::worker::transcript::Format;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -128,6 +128,14 @@ pub fn all(config: &Config) -> Result<BTreeMap<String, Agent>> {
         agent
             .limit_patterns
             .extend(change.limit_patterns.iter().cloned());
+    }
+    // Claude Code once more, paid by the API key. It follows the user's changes to `claude`.
+    if config.claude_api.is_set() && !agents.contains_key(CLAUDE_API) {
+        let mut api = agents[CLAUDE].clone();
+        api.name = CLAUDE_API.into();
+        api.display = "Claude Code with an API key".into();
+        api.skill_dir = None;
+        agents.insert(api.name.clone(), api);
     }
     Ok(agents)
 }

@@ -56,6 +56,10 @@ fn main() {
         ),
         ("a_fallback_agent_takes_over", a_fallback_agent_takes_over),
         (
+            "the_api_key_is_used_first_then_the_plan",
+            the_api_key_is_used_first_then_the_plan,
+        ),
+        (
             "no_credit_and_no_fallback_fails",
             no_credit_and_no_fallback_fails,
         ),
@@ -292,6 +296,9 @@ fn fake_agent(arguments: &[String]) -> i32 {
     let line = lines.next().unwrap_or("none nothing").to_string();
     fs::write(&source, lines.collect::<Vec<_>>().join("\n")).unwrap();
     println!("fake agent {name} works on '{task}'");
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+        append(&home.join("keys"), &key);
+    }
     let (expected, behaviour) = line.split_once(' ').unwrap();
     append(&home.join("calls"), &format!("{name} {task} {behaviour}"));
     let temp = std::env::var("AUTOPILOT_TEMP").unwrap();
@@ -1152,6 +1159,29 @@ fn a_fallback_agent_takes_over() {
     rig.script(&["fake long-limit", "spare done", "spare complete"]);
     assert_eq!(rig.run(&job), JobStatus::Completed);
     assert_eq!(tasks(&job)[0].attempts, 0);
+}
+
+fn the_api_key_is_used_first_then_the_plan() {
+    let me = std::env::current_exe()
+        .unwrap()
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    // Both run the fake program. The second name is the one that autopilot would give the API agent.
+    let rig = Rig::with_config(&format!(
+        "[claude_api]\nkey = \"test-key\"\n[agents.claude]\ncommands = [\"{me}\"]\nargs = [\"{{prompt}}\", \"claude\"]\n[agents.claude-api]\ncommands = [\"{me}\"]\nargs = [\"{{prompt}}\", \"claude-api\"]\n"
+    ));
+    // "wait" keeps a task with its agent, but never holds it at an empty API credit.
+    let job = rig.create(serde_json::json!({
+        "roles": { "default": { "agent": "claude" } }, "on_limit": "wait"
+    }));
+    rig.script(&["claude-api credit", "claude done", "claude complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(tasks(&job)[0].attempts, 0);
+    // Only the API session got the key.
+    let keys = fs::read_to_string(rig.home.join("keys")).unwrap();
+    assert_eq!(keys.trim(), "test-key");
+    assert!(!rig.ok(&["config", "show"]).contains("test-key"));
 }
 
 fn no_credit_and_no_fallback_fails() {

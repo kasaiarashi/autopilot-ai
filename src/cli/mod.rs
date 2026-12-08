@@ -286,10 +286,10 @@ struct LogArgs {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// Show the settings (webhook URLs are hidden)
+    /// Show the settings (webhook URLs and keys are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
+    /// fallback-agents, claude-api-key, claude-api-key-command, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -1511,6 +1511,9 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
                     *url = Some("(set, hidden)".into());
                 }
             }
+            if config.claude_api.key.is_some() {
+                config.claude_api.key = Some("(set, hidden)".into());
+            }
             let choices = config
                 .bots
                 .default
@@ -1580,8 +1583,8 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
         config.save(home)?;
         home.config_file()
     } else if in_project {
-        if key == "auto-update" {
-            bail!("auto-update is only in your own settings: leave out --project");
+        if key == "auto-update" || key.starts_with("claude-api-") {
+            bail!("{key} is only in your own settings: leave out --project");
         }
         let project = current_project(home)?;
         if project.is_home(home) {
@@ -1637,6 +1640,19 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
             config.notify.ntfy_url = value;
         }
         "ntfy-token" => config.notify.ntfy_token = value,
+        // One source of the key: setting one removes the other.
+        "claude-api-key" => {
+            config.claude_api = store::ClaudeApi {
+                key: value,
+                key_command: None,
+            }
+        }
+        "claude-api-key-command" => {
+            config.claude_api = store::ClaudeApi {
+                key: None,
+                key_command: value,
+            }
+        }
         "session-permissions" => config.session.permissions = permissions(value.as_deref())?,
         "temp-dir" => config.temp_dir = value,
         "notify-command" => config.notify.command = value,
@@ -1806,7 +1822,7 @@ fn doctor(home: &Home) -> Result<()> {
         } else {
             paint(DIM, " [experimental]")
         };
-        let name = ui::column(&agent.name, 9);
+        let name = ui::column(&agent.name, 10);
         let Some(program) = agent.program() else {
             say!(
                 "  {} {} {}{note}",
@@ -1883,6 +1899,12 @@ fn doctor(home: &Home) -> Result<()> {
         config.fallback_agents.join(", ")
     };
     say!("  {} {fallback}", paint(DIM, "fallback agents:"));
+    if config.claude_api.is_set() {
+        say!(
+            "  {} claude-api (your API key) runs before claude",
+            paint(DIM, "claude:")
+        );
+    }
     Ok(())
 }
 

@@ -17,8 +17,8 @@ use crate::cleanup;
 use crate::notify::Level;
 use crate::store::ReviewGate;
 use crate::store::{
-    self, AgentLimit, Config, Home, Job, JobDir, JobState, JobStatus, Kind, NewTask, OnLimit,
-    Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting, ready,
+    self, AgentLimit, CLAUDE, CLAUDE_API, Config, Home, Job, JobDir, JobState, JobStatus, Kind,
+    NewTask, OnLimit, Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting, ready,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
@@ -595,11 +595,24 @@ impl Worker {
         let program = agent
             .program()
             .with_context(|| format!("the review agent {name} is not on PATH"))?;
-        Ok(Some(Chosen {
+        let mut chosen = Chosen {
             agent,
             program,
             model: gate.model.clone(),
-        }))
+            environment: Vec::new(),
+        };
+        let shared = &self.shared;
+        if name == CLAUDE
+            && shared.config.claude_api.is_set()
+            && !SharedLimits::new(&shared.home)
+                .active()?
+                .contains_key(CLAUDE_API)
+            && let Some(environment) = shared.api_environment()
+        {
+            chosen.agent = agents::find(&shared.config, CLAUDE_API)?;
+            chosen.environment = environment;
+        }
+        Ok(Some(chosen))
     }
 
     fn current(&self) -> String {
@@ -868,16 +881,26 @@ impl Worker {
             };
             if let Some(limit) = limits.get(&name) {
                 earliest = Some(earliest.map_or(limit.until, |e| e.min(limit.until)));
-                // With "wait", the task stays with its own agent.
-                if shared.job.on_limit == OnLimit::Wait {
+                // With "wait", the task stays with its own agent. The API key is only the first way to
+                // pay for `claude`, so its limit never holds the work.
+                if shared.job.on_limit == OnLimit::Wait && name != CLAUDE_API {
                     break;
                 }
                 continue;
             }
+            let environment = if name == CLAUDE_API && shared.config.claude_api.is_set() {
+                match shared.api_environment() {
+                    Some(environment) => environment,
+                    None => continue,
+                }
+            } else {
+                Vec::new()
+            };
             return Ok(Choice::Ready(Box::new(Chosen {
                 agent,
                 program,
                 model,
+                environment,
             })));
         }
         match earliest {
@@ -905,7 +928,7 @@ impl Worker {
             Some(task) if task.kind == Kind::Plan => Phase::Plan,
             Some(_) => Phase::Work,
         };
-        let successor = (shared.job.on_limit == OnLimit::Reassign)
+        let successor = (shared.job.on_limit == OnLimit::Reassign || agent == CLAUDE_API)
             .then(|| {
                 candidates(&shared.job, &shared.config, phase, task.as_ref())
                     .into_iter()
@@ -1141,7 +1164,7 @@ fn candidates(
         .agent
         .clone()
         .or_else(|| config.default_agent.clone())
-        .unwrap_or_else(|| "claude".to_string());
+        .unwrap_or_else(|| CLAUDE.to_string());
     let role_agent = role.agent.clone().unwrap_or_else(|| base.clone());
     // The default model belongs to the default agent, so another agent does not get it.
     let role_model = role
@@ -1167,6 +1190,15 @@ fn candidates(
                 .clone()
                 .map(|agent| (agent, fallback.model.clone()))
         }));
+    }
+    if config.claude_api.is_set() {
+        list = list
+            .into_iter()
+            .flat_map(|(name, model)| {
+                let api = (name == CLAUDE).then(|| (CLAUDE_API.to_string(), model.clone()));
+                api.into_iter().chain([(name, model)])
+            })
+            .collect();
     }
     let mut seen = HashSet::new();
     list.retain(|(name, _)| seen.insert(name.clone()));

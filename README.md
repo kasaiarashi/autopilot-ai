@@ -172,6 +172,22 @@ autopilot limits clear claude  # your quota came back early
 
 Custom agents can add their own patterns with `limit_patterns = ["regex"]`.
 
+### API credit first, then your plan
+
+Claude Max, Ultra and Team plans include [monthly API credit](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers). Claim it, make an API key in the linked Console organization, and give autopilot the key:
+
+```sh
+autopilot config set claude-api-key -                      # paste the key
+autopilot config set claude-api-key-command "<command>"    # or: a command that prints it
+autopilot config unset claude-api-key                      # off again
+```
+
+Wherever a job would run `claude`, it now runs `claude-api` first: Claude Code with that key. When the credit is used up, the work goes to `claude` on your plan's limits, and `claude-api` is tried again a day later (`autopilot limits clear claude-api` tries at once). This also happens with `"on_limit": "wait"`.
+
+- **To never pay extra**, keep auto-reload off in the Console and buy no credits.
+- **The sessions can read the key**, as can the commands they run, because it is in their `ANTHROPIC_API_KEY`.
+- **Only your own settings** can hold the key. The plain `claude` agent uses your plan only if you have not set `ANTHROPIC_API_KEY` for your whole account.
+
 ## Watching
 
 ```sh

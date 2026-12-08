@@ -10,8 +10,9 @@ mod project;
 mod queue;
 
 pub use config::{
-    BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CleanupConfig, Config, NO_BOT,
-    NotifyConfig, Permissions, SessionConfig, SetupRecord, Storage, WorkerTiming,
+    BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CLAUDE, CLAUDE_API, ClaudeApi,
+    CleanupConfig, Config, NO_BOT, NotifyConfig, Permissions, SessionConfig, SetupRecord, Storage,
+    WorkerTiming,
 };
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,

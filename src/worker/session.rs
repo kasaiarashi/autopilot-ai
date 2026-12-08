@@ -15,7 +15,8 @@ use crate::notify_command;
 use crate::perforce::submit::At;
 use crate::perforce::{self, hook, submit};
 use crate::store::{
-    self, Config, Delivery, Home, Job, JobDir, Kind, PhaseRules, Rule, RuleFile, Status, Task,
+    self, AgentLimit, CLAUDE_API, Config, Delivery, Home, Job, JobDir, Kind, PhaseRules, Rule,
+    RuleFile, SharedLimits, Status, Task,
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, TimeZone};
@@ -55,6 +56,8 @@ pub struct Chosen {
     pub agent: Agent,
     pub program: PathBuf,
     pub model: Option<String>,
+    /// Variables of this agent only, such as its API key.
+    pub environment: Vec<(String, OsString)>,
 }
 
 impl Chosen {
@@ -82,6 +85,39 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// What a `claude-api` session gets. `None` when the key cannot be had: `claude` then runs instead.
+    pub fn api_environment(&self) -> Option<Vec<(String, OsString)>> {
+        let api = &self.config.claude_api;
+        let key = match &api.key_command {
+            Some(line) => crate::bot::from_command(line, "API key"),
+            None => Ok(api.key.clone().unwrap_or_default()),
+        };
+        match key {
+            Ok(key) => Some(vec![("ANTHROPIC_API_KEY".into(), key.into())]),
+            Err(error) => {
+                self.log(&format!("{CLAUDE_API} is left out: {error:#}"));
+                None
+            }
+        }
+    }
+
+    /// Records for every worker that the account of an agent has no credit, when its output says so.
+    pub fn note_empty_credit(&self, agent: &Agent, files: &[PathBuf]) -> Result<()> {
+        let found = files.iter().find_map(|file| {
+            limit::detect(&limit::tail(file), Local::now(), &agent.limit_patterns)
+        });
+        if let Some(Limit::Credit { line }) = found {
+            SharedLimits::new(&self.home).set(
+                &agent.name,
+                AgentLimit {
+                    until: Local::now() + chrono::Duration::hours(super::NO_CREDIT_HOURS),
+                    reason: line,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn new(home: Home, dir: JobDir, job: Job, config: Config) -> Self {
         Self {
             notifier: Notifier::from_config(&config, job.project()),
@@ -961,6 +997,7 @@ fn agent_session(
         chosen.model.as_deref(),
     );
     let mut environment = shared.environment(task_id, &place.lane, number)?;
+    environment.extend(chosen.environment.iter().cloned());
     let hooks = PerforceHooks::set_up(
         shared,
         chosen,
@@ -1652,6 +1689,7 @@ fn review(
     );
     let mut environment = shared.environment(None, &place.lane, place.number)?;
     environment.push(("AUTOPILOT_VERDICT".into(), verdict.clone().into()));
+    environment.extend(chosen.environment.iter().cloned());
     // A reviewer has no changelist, so it can open nothing.
     let hooks = PerforceHooks::set_up(
         shared,
@@ -1690,6 +1728,10 @@ fn review(
     let end = running.wait(limit, shared.poll(), || shared.stop_requested())?;
     let _ = reading.recv_timeout(READER_TIMEOUT);
     let Some(answer) = read_optional(&verdict)? else {
+        // Without this, an empty API credit would fail one review after another.
+        if chosen.agent.name == CLAUDE_API {
+            shared.note_empty_credit(&chosen.agent, &[file("log"), file("err")])?;
+        }
         return Ok(Err(format!(
             "The reviewer gave no verdict ({}).",
             end.describe()

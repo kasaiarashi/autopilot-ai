@@ -54,9 +54,37 @@ pub struct Config {
     pub auto_update: bool,
     /// Run everything that a worker starts at low CPU and GPU priority (Windows).
     pub low_priority: bool,
+    /// Only your own settings may set it: it is a secret, and it spends money.
+    #[serde(skip_serializing_if = "ClaudeApi::is_empty")]
+    pub claude_api: ClaudeApi,
     /// Changes to built-in agents, and user-defined agents.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
+}
+
+pub const CLAUDE: &str = "claude";
+/// Claude Code with an API key. It goes ahead of `claude` wherever that agent would run.
+pub const CLAUDE_API: &str = "claude-api";
+
+/// The API key that `claude-api` sessions get, such as one that spends a plan's monthly API credit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeApi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// A command whose output is the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_command: Option<String>,
+}
+
+impl ClaudeApi {
+    pub fn is_set(&self) -> bool {
+        self.key.is_some() || self.key_command.is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.is_set()
+    }
 }
 
 /// Which permissions a startup session asks for.
@@ -481,7 +509,7 @@ fn refuse_user_only(path: &Path, table: &toml::Table) -> Result<()> {
             );
         }
     }
-    let found = if let Some(key) = ["agents", "session", "bots", "auto_update"]
+    let found = if let Some(key) = ["agents", "claude_api", "session", "bots", "auto_update"]
         .iter()
         .find(|key| table.contains_key(**key))
     {

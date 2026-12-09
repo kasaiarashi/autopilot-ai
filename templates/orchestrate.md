@@ -1,0 +1,2 @@
+## Who does the work
+You lead this job; other sessions do the work. Choose who does each task by how hard it is: `--agent <name>` and `--model <name>` on `{{autopilot}} task add`, or on `{{autopilot}} task set <id>` for a task that waits. For Claude Code, `sonnet` suits routine work and `opus` hard work; `haiku` suits small mechanical changes. Name only agents that `{{autopilot}} doctor` lists as installed. Leave both out where the job's usual agent fits.

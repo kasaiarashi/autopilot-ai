@@ -78,6 +78,14 @@ enum Command {
     },
     /// Check the installed agents, the skill files and the settings
     Doctor,
+    /// Give jobs an orchestrator, which plans, checks each finished task and reviews. For all jobs, use
+    /// `config set orchestrator`
+    Orchestrator {
+        /// `agent` or `agent/model` (such as claude/opus), `off`, or `default` for the one of the settings
+        value: String,
+        /// The job ids. Default: the newest job of the current folder
+        jobs: Vec<String>,
+    },
     /// Show the version, the author and the repository
     About,
     /// Show or change settings
@@ -289,7 +297,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs and keys are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// fallback-agents, claude-api-key, claude-api-key-command, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
+    /// orchestrator, fallback-agents, claude-api-key, claude-api-key-command, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -424,7 +432,7 @@ enum TaskCommand {
         #[command(flatten)]
         job: TaskJob,
     },
-    /// Give a task to another agent or model
+    /// Change a task: its agent, model, details or acceptance
     Set {
         id: String,
         /// The agent, or "-" for the job's
@@ -433,6 +441,12 @@ enum TaskCommand {
         /// The model, or "-" for the default
         #[arg(long)]
         model: Option<String>,
+        /// New details
+        #[arg(long)]
+        details: Option<String>,
+        /// New acceptance
+        #[arg(long)]
+        acceptance: Option<String>,
         #[command(flatten)]
         job: TaskJob,
     },
@@ -753,6 +767,7 @@ pub fn run() -> Result<()> {
             args.lines,
             !args.no_follow,
         ),
+        Command::Orchestrator { value, jobs } => orchestrator(&home, &value, jobs),
         Command::Limits { command } => match command {
             None => view::limits(&home),
             Some(LimitCommand::Clear { agent }) => {
@@ -771,6 +786,44 @@ pub fn run() -> Result<()> {
 }
 
 /// The named job, else the newest job whose folder holds the current folder.
+fn check_orchestrator(config: &Config, value: &str) -> Result<()> {
+    if value != store::NO_ORCHESTRATOR {
+        agents::find(config, &store::agent_and_model(value).0)?;
+    }
+    Ok(())
+}
+
+fn orchestrator(home: &Home, value: &str, jobs: Vec<String>) -> Result<()> {
+    refuse_inside_session("choose the orchestrator")?;
+    let value = Some(value.to_string()).filter(|value| value != "default");
+    let ids = if jobs.is_empty() {
+        vec![None]
+    } else {
+        jobs.into_iter().map(Some).collect()
+    };
+    // Every job is checked before the first one changes.
+    let mut found = Vec::new();
+    for id in ids {
+        let dir = resolve_job(home, id)?;
+        let job = dir.load_job()?;
+        if let Some(value) = &value {
+            check_orchestrator(&job_config(home, &job)?, value)?;
+        }
+        found.push((dir, job));
+    }
+    for (dir, mut job) in found {
+        job.orchestrator = value.clone();
+        store::write_json(&dir.job_file(), &job)?;
+        let said = value.as_deref().unwrap_or("as the settings say");
+        say!(
+            "{}",
+            ui::ok(format!("{}: the orchestrator is {said}.", job.id))
+        );
+    }
+    say!("  A worker that runs takes it after `autopilot pause` and `autopilot resume`.");
+    Ok(())
+}
+
 fn resolve_job(home: &Home, id: Option<String>) -> Result<JobDir> {
     if let Some(id) = id.filter(|id| !id.is_empty()) {
         return home.open_job(&id);
@@ -1362,13 +1415,22 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             id,
             agent,
             model,
+            details,
+            acceptance,
             job,
         } => {
-            refuse_inside_session("reassign tasks")?;
-            if agent.is_none() && model.is_none() {
-                bail!("give --agent or --model");
+            // The orchestrator steers the tasks that wait. No other session changes a task.
+            let orchestrator = std::env::var_os(store::ORCHESTRATOR_VARIABLE).is_some();
+            if !orchestrator {
+                refuse_inside_session("change tasks")?;
+            }
+            if agent.is_none() && model.is_none() && details.is_none() && acceptance.is_none() {
+                bail!("give --agent, --model, --details or --acceptance");
             }
             let (dir, queue) = open(job)?;
+            if orchestrator && queue.get(&id)?.status != Status::Open {
+                bail!("only a task that waits can be changed: add a new task instead");
+            }
             if let Some(agent) = agent.as_deref().filter(|a| *a != "-") {
                 agents::find(&job_config(home, &dir.load_job()?)?, agent)?;
             }
@@ -1381,6 +1443,12 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 if let Some(model) = model {
                     task.model = value(model);
                     task.ran_by.clear();
+                }
+                if let Some(details) = details {
+                    task.details = details;
+                }
+                if let Some(acceptance) = acceptance {
+                    task.acceptance = acceptance;
                 }
                 Ok(())
             })?;
@@ -1710,6 +1778,12 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
                 _ => rules.max_transcript_mb = number.unwrap_or(defaults.max_transcript_mb),
             }
         }
+        "orchestrator" => {
+            if let Some(value) = &value {
+                check_orchestrator(config, value)?;
+            }
+            config.orchestrator = value;
+        }
         "default-agent" => {
             if let Some(name) = &value {
                 agents::find(config, name)?;
@@ -1899,6 +1973,9 @@ fn doctor(home: &Home) -> Result<()> {
         config.fallback_agents.join(", ")
     };
     say!("  {} {fallback}", paint(DIM, "fallback agents:"));
+    if let Some(lead) = &config.orchestrator {
+        say!("  {} {lead}", paint(DIM, "orchestrator:"));
+    }
     if config.claude_api.is_set() {
         say!(
             "  {} claude-api (your API key) runs before claude",

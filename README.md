@@ -99,6 +99,30 @@ Each task can name its own agent and model:
 
 Change it later with `autopilot task set T2 --agent cursor`.
 
+## Orchestrator
+
+A strong model can lead while cheaper ones do the work:
+
+```sh
+autopilot config set orchestrator claude/opus          # all jobs
+autopilot config set orchestrator claude/opus --project # the jobs of this project
+autopilot orchestrator claude/fable <job> <job>        # these jobs
+autopilot orchestrator off <job>                       # not this one
+autopilot config unset orchestrator                    # off again
+```
+
+A plan can also say `"orchestrator": "claude/opus"`. The orchestrator then:
+
+- runs the planning sessions, and chooses the agent and model of each task;
+- **checks every finished task** in a session of its own (`Check T1`, right behind it): it adds tasks for what is wrong and updates the tasks that wait;
+- runs the final review.
+
+Work tasks keep their own agent and model, else those of the job (`"roles": {"work": {"model": "sonnet"}}`). Set those to a cheaper model, or the work runs on your agent's default.
+
+- **It costs about one more session per task**, and these count toward `limits.max_sessions` (50 unless the job says more).
+- A check runs after the task is delivered, so a fix is a new task. Tasks of other lanes do not wait for it.
+- A worker that already runs takes the setting after `pause` and `resume`.
+
 ## Parallel work
 
 Tasks run in **lanes**. Tasks of one lane run one after another and **share one folder**. Different lanes run **at the same time**, each in its own git worktree.
@@ -318,6 +342,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot task list` / `add` / `move` / `set` / `reopen <id>` | Manage the queue. See [The order of tasks](#the-order-of-tasks). |
 | `autopilot task import --from queue.json [--dry-run]` | Take over another loop's queue. The file holds `items` with `id`, `title`, `kind` (`implement`, `plan`, `command`), `status` (`open`, `active`, `done`, `parked`), `owner`, `acceptance`, `result` and `command` (its arguments, after `--command-prefix`). Ids stay. The active item runs first, then the owner's, then the others; parked ones become blocked. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
+| `autopilot orchestrator <agent[/model]\|off\|default> [jobs]` | Who leads these jobs. See [Orchestrator](#orchestrator). |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
 | `autopilot board init` / `assign` / `list` / `work` | The team board. See [Team board](#team-board-one-lead-many-autopilots). |
 | `autopilot job list` / `remove <id>` | All jobs; delete one. |

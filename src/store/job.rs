@@ -30,6 +30,9 @@ pub struct Job {
     pub created: String,
     #[serde(default)]
     pub roles: Roles,
+    /// The orchestrator of this job, as `agent` or `agent/model`, or `off`. Unset: the one of the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<String>,
     /// Agents to use, in order, while the chosen agent is at its usage limit.
     #[serde(default)]
     pub fallback: Vec<Role>,
@@ -55,7 +58,27 @@ pub struct Job {
     pub board: Option<crate::board::Link>,
 }
 
+/// Turns the orchestrator off for a job, over the settings.
+pub const NO_ORCHESTRATOR: &str = "off";
+
+/// Splits `agent` or `agent/model`.
+pub fn agent_and_model(value: &str) -> (String, Option<String>) {
+    match value.split_once('/') {
+        Some((agent, model)) => (agent.to_string(), Some(model.to_string())),
+        None => (value.to_string(), None),
+    }
+}
+
 impl Job {
+    /// The agent and model that plan, check each finished task and review. `None`: no orchestrator.
+    pub fn orchestrator(&self, config: &super::Config) -> Option<(String, Option<String>)> {
+        let value = self
+            .orchestrator
+            .as_ref()
+            .or(config.orchestrator.as_ref())?;
+        (value != NO_ORCHESTRATOR).then(|| agent_and_model(value))
+    }
+
     pub fn project(&self) -> &PathBuf {
         if self.project.as_os_str().is_empty() {
             &self.workdir

@@ -8,6 +8,8 @@ const BASE: &str = include_str!("../../templates/session.md");
 const PLAN: &str = include_str!("../../templates/plan.md");
 const WORK: &str = include_str!("../../templates/work.md");
 const REVIEW: &str = include_str!("../../templates/review.md");
+const CHECK: &str = include_str!("../../templates/check.md");
+const ORCHESTRATE: &str = include_str!("../../templates/orchestrate.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
 const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
 /// How many tasks of each kind a session sees. A prompt must not grow with a long queue.
@@ -38,6 +40,8 @@ pub struct Session<'a> {
     pub pictures: Option<&'a Path>,
     /// How long the session may take.
     pub minutes: u64,
+    /// This session is the orchestrator's.
+    pub orchestrator: bool,
 }
 
 /// The rules of one session, with the files they name read.
@@ -53,6 +57,7 @@ pub fn build(session: &Session) -> String {
     let section = match task {
         None => REVIEW,
         Some(task) if task.kind == Kind::Plan => PLAN,
+        Some(task) if task.kind == Kind::Check => CHECK,
         Some(_) => WORK,
     };
     // Fixed values are replaced in the templates only; text of the user or an agent is added afterwards.
@@ -101,6 +106,10 @@ pub fn build(session: &Session) -> String {
     }
     text.push('\n');
     text.push_str(&fill(section));
+    if session.orchestrator {
+        text.push('\n');
+        text.push_str(&fill(ORCHESTRATE));
+    }
 
     let _ = write!(
         text,
@@ -180,8 +189,8 @@ pub fn build(session: &Session) -> String {
         (_, None) => text.push_str(
             "\n## Perforce\nThis project is in Perforce. In this review, do not edit, open or submit anything. A task that is missing or wrong gets a new task.\n",
         ),
-        (_, Some(task)) if task.kind == Kind::Plan => text.push_str(
-            "\n## Perforce\nThis project is in Perforce. Planning changes no files, so make no changelist, and report with `--no-changes`.\n",
+        (_, Some(task)) if matches!(task.kind, Kind::Plan | Kind::Check) => text.push_str(
+            "\n## Perforce\nThis project is in Perforce. This session changes no files, so make no changelist, and report with `--no-changes`.\n",
         ),
         (_, Some(_)) => {
             text.push_str(&fill(P4_COMMON));

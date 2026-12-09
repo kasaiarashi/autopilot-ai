@@ -305,6 +305,7 @@ impl Worker {
         if self.state.running.iter().any(|r| r.task.is_empty()) {
             return Ok(None);
         }
+        self.add_checks()?;
         // Merging changes the main lane's folder, so no session may work there.
         if !busy.iter().any(String::is_empty)
             && lanes::integrate(&shared, &mut self.state, &busy)? > 0
@@ -321,6 +322,8 @@ impl Worker {
             return Ok(None);
         }
 
+        // A delivery just now may have finished a task.
+        self.add_checks()?;
         let queue = shared.dir.queue();
         let tasks = queue.tasks()?;
         let candidates: Vec<Task> = ready(&tasks, |lane| self.state.lanes.contains_key(lane))
@@ -353,7 +356,8 @@ impl Worker {
                 delayed = true;
                 continue;
             }
-            let phase = if task.kind == Kind::Plan {
+            // A check changes no files, like planning.
+            let phase = if matches!(task.kind, Kind::Plan | Kind::Check) {
                 Phase::Plan
             } else {
                 Phase::Work
@@ -432,6 +436,35 @@ impl Worker {
             Choice::Limited(until) => self.wait_for_limit(until)?,
         }
         Ok(None)
+    }
+
+    /// Puts the orchestrator's check right behind each task that it has still to look at.
+    fn add_checks(&mut self) -> Result<()> {
+        let queue = self.shared.dir.queue();
+        for task in queue.tasks()? {
+            if !task.needs_check || task.status != Status::Done {
+                continue;
+            }
+            if self.shared.job.orchestrator(&self.shared.config).is_some() {
+                let check = NewTask {
+                    title: format!("Check {}: {}", task.id, task.title),
+                    kind: Kind::Check,
+                    details: format!(
+                        "Done by {}.\n\nTask: {}\n{}\n\nIt was to meet: {}\n\nIts report: {}",
+                        task.ran_by, task.title, task.details, task.acceptance, task.result
+                    ),
+                    lane: task.lane.clone(),
+                    depends_on: vec![task.id.clone()],
+                    ..Default::default()
+                };
+                queue.add_placed(check, store::Place::After(vec![task.id.clone()]))?;
+            }
+            queue.update(&task.id, |t| {
+                t.needs_check = false;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Keeps the notes short and the temp folder small. A failure is logged and stops nothing.
@@ -521,8 +554,11 @@ impl Worker {
             note = lanes::unmerged(&self.state).join("\n");
         }
         if let Some(task) = &task {
+            let check =
+                task.kind == Kind::Work && shared.job.orchestrator(&shared.config).is_some();
             shared.dir.queue().update(&task.id, |t| {
                 t.session = number;
+                t.needs_check = check;
                 if let Some(chosen) = &agent {
                     t.ran_by = chosen.label();
                 }
@@ -925,7 +961,7 @@ impl Worker {
         };
         let phase = match &task {
             None => Phase::Review,
-            Some(task) if task.kind == Kind::Plan => Phase::Plan,
+            Some(task) if matches!(task.kind, Kind::Plan | Kind::Check) => Phase::Plan,
             Some(_) => Phase::Work,
         };
         let successor = (shared.job.on_limit == OnLimit::Reassign || agent == CLAUDE_API)
@@ -1173,12 +1209,17 @@ fn candidates(
         .or_else(|| default.model.clone().filter(|_| role_agent == base));
     let own_agent = task.and_then(|t| t.agent.clone());
     let own_model = task.and_then(|t| t.model.clone());
+    // The orchestrator does everything but the work itself.
+    let lead = job.orchestrator(config).filter(|_| phase != Phase::Work);
     let first = match own_agent {
         Some(agent) => {
             let model = own_model.or_else(|| role_model.filter(|_| agent == role_agent));
             (agent, model)
         }
-        None => (role_agent, own_model.or(role_model)),
+        None => match lead {
+            Some((agent, model)) => (agent, own_model.or(model)),
+            None => (role_agent, own_model.or(role_model)),
+        },
     };
     let mut list = vec![first];
     if job.fallback.is_empty() {

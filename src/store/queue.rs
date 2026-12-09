@@ -15,6 +15,8 @@ pub enum Kind {
     Work,
     /// A shell command that the worker runs itself, without an agent.
     Command,
+    /// The orchestrator looks at a finished task and steers the work that follows.
+    Check,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,9 @@ pub struct Task {
     /// the lane goes on with other tasks meanwhile.
     #[serde(default)]
     pub waits_for: Vec<String>,
+    /// The orchestrator has still to check this task.
+    #[serde(default)]
+    pub needs_check: bool,
     /// The agent of the last session on this task.
     #[serde(default)]
     pub ran_by: String,
@@ -519,6 +524,7 @@ fn build(existing: &[Task], new: NewTask) -> Result<Task> {
         lane: lane_name(&new.lane)?,
         depends_on,
         waits_for: Vec::new(),
+        needs_check: false,
         ran_by: String::new(),
         changelist: None,
         session: 0,

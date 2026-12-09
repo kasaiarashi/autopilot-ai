@@ -72,6 +72,8 @@ struct PlanFile {
     #[serde(default)]
     roles: Roles,
     #[serde(default)]
+    orchestrator: Option<String>,
+    #[serde(default)]
     fallback: Vec<Role>,
     #[serde(default)]
     on_limit: OnLimit,
@@ -278,6 +280,7 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         on_limit: plan.on_limit,
         created: store::now(),
         roles: plan.roles,
+        orchestrator: plan.orchestrator,
         fallback: plan.fallback,
         rules: plan.rules,
         phase_rules: plan.phase_rules,

@@ -15,8 +15,8 @@ use crate::notify_command;
 use crate::perforce::submit::At;
 use crate::perforce::{self, hook, submit};
 use crate::store::{
-    self, AgentLimit, CLAUDE_API, Config, Delivery, Home, Job, JobDir, Kind, PhaseRules, Rule,
-    RuleFile, SharedLimits, Status, Task,
+    self, AgentLimit, CLAUDE_API, Config, Delivery, Home, Job, JobDir, Kind, ORCHESTRATOR_VARIABLE,
+    PhaseRules, Rule, RuleFile, SharedLimits, Status, Task,
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Local, TimeZone};
@@ -917,6 +917,7 @@ fn agent_session(
 
     let logs = shared.dir.logs_dir();
     let file = |extension: &str| logs.join(format!("session-{number:04}.{extension}"));
+    let leads = spec.phase != Phase::Work && shared.job.orchestrator(&shared.config).is_some();
     let prompt_file = file("md");
     let status_file = file("status.md");
     let before = queue.tasks()?;
@@ -962,6 +963,7 @@ fn agent_session(
             rules: &rules,
             pictures: shared.picture_dir().as_deref(),
             minutes: shared.minutes(spec.phase),
+            orchestrator: leads,
         }),
     )?;
     if spec.phase == Phase::Review {
@@ -998,6 +1000,10 @@ fn agent_session(
     );
     let mut environment = shared.environment(task_id, &place.lane, number)?;
     environment.extend(chosen.environment.iter().cloned());
+    if leads {
+        // Lets it change the tasks that wait.
+        environment.push((ORCHESTRATOR_VARIABLE.into(), "1".into()));
+    }
     let hooks = PerforceHooks::set_up(
         shared,
         chosen,

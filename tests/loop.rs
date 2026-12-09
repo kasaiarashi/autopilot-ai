@@ -56,6 +56,10 @@ fn main() {
         ),
         ("a_fallback_agent_takes_over", a_fallback_agent_takes_over),
         (
+            "the_orchestrator_checks_each_task",
+            the_orchestrator_checks_each_task,
+        ),
+        (
             "the_api_key_is_used_first_then_the_plan",
             the_api_key_is_used_first_then_the_plan,
         ),
@@ -1182,6 +1186,32 @@ fn the_api_key_is_used_first_then_the_plan() {
     let keys = fs::read_to_string(rig.home.join("keys")).unwrap();
     assert_eq!(keys.trim(), "test-key");
     assert!(!rig.ok(&["config", "show"]).contains("test-key"));
+}
+
+fn the_orchestrator_checks_each_task() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({ "orchestrator": "spare" }));
+    // The check finds a problem and adds a task, which is checked too. The final review is the
+    // orchestrator's.
+    rig.script(&[
+        "fake done",
+        "spare add",
+        "spare done",
+        "fake done",
+        "spare done",
+        "spare complete",
+    ]);
+    // "add" only adds a task, so the check runs once more and then reports.
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let kinds: Vec<autopilot::store::Kind> = tasks(&job).iter().map(|t| t.kind).collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| **k == autopilot::store::Kind::Check)
+            .count(),
+        2
+    );
+    assert!(tasks(&job).iter().all(|t| !t.needs_check));
 }
 
 fn no_credit_and_no_fallback_fails() {

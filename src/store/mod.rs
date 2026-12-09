@@ -11,12 +11,12 @@ mod queue;
 
 pub use config::{
     BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CLAUDE, CLAUDE_API, ClaudeApi,
-    CleanupConfig, Config, NO_BOT, NotifyConfig, Permissions, SessionConfig, SetupRecord, Storage,
-    WorkerTiming,
+    CleanupConfig, Config, NO_BOT, NotifyConfig, ORCHESTRATOR_VARIABLE, Permissions, SessionConfig,
+    SetupRecord, Storage, WorkerTiming,
 };
 pub use job::{
-    Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, OnLimit, PhaseRules, Role, Roles,
-    Rule, RuleFile, RunningSession, Standing, Worktree,
+    Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, NO_ORCHESTRATOR, OnLimit,
+    PhaseRules, Role, Roles, Rule, RuleFile, RunningSession, Standing, Worktree, agent_and_model,
 };
 pub use limits::{AgentLimit, SharedLimits};
 pub use policy::{

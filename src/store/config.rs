@@ -13,6 +13,9 @@ pub struct Config {
     /// The agent for jobs that name none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    /// The orchestrator of jobs that name none, as `agent` or `agent/model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<String>,
     /// Agents that take over, in order, when a job's agent is at its usage limit and the job names no fallback.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fallback_agents: Vec<String>,
@@ -61,6 +64,9 @@ pub struct Config {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
 }
+
+/// Set in the sessions of the orchestrator.
+pub const ORCHESTRATOR_VARIABLE: &str = "AUTOPILOT_ORCHESTRATOR";
 
 pub const CLAUDE: &str = "claude";
 /// Claude Code with an API key. It goes ahead of `claude` wherever that agent would run.

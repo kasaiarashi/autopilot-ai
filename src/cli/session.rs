@@ -406,7 +406,10 @@ pub fn open(home: &Home, key: &str) -> Result<String> {
             .args(words);
         format!("Started the session {name} in tmux (`tmux attach -t {key}`).")
     };
+    // The terminal starts from the project folder too, not from where the logon entry runs (the
+    // autopilot home), whatever the terminal does with its own starting-directory option.
     let status = command
+        .current_dir(&record.folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

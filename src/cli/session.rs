@@ -368,7 +368,22 @@ pub fn open(home: &Home, key: &str) -> Result<String> {
     let told = if cfg!(windows) {
         if let Some(terminal) = agents::which("wt") {
             command = Command::new(terminal);
-            command.args(["-d", &folder, "--title", name]).args(words);
+            command.args(["-d", &folder, "--title", name]);
+            if let Some(pwsh) = agents::which("pwsh") {
+                // PowerShell 7 with its own profile, so the window has the colours of the user's
+                // PowerShell tabs. A quoted word is one word for it, and `''` is a quote in it.
+                let quoted: Vec<String> = words
+                    .iter()
+                    .map(|word| format!("'{}'", word.replace('\'', "''")))
+                    .collect();
+                command
+                    .args(["-p", "PowerShell"])
+                    .arg(pwsh)
+                    .args(["-NoLogo", "-NoProfile", "-Command"])
+                    .arg(format!("& {}", quoted.join(" ")));
+            } else {
+                command.args(words);
+            }
         } else {
             command = Command::new("cmd");
             // The empty word is the window's title: `start` takes the first quoted word for it.

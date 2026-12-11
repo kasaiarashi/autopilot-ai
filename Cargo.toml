@@ -1,6 +1,6 @@
 [package]
 name = "autopilot"
-version = "0.6.1"
+version = "0.6.2"
 authors = ["Krishna Teja Mekala"]
 edition = "2024"
 description = "Runs AI coding agents unattended until a task is complete"

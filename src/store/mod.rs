@@ -11,8 +11,8 @@ mod queue;
 
 pub use config::{
     BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CLAUDE, CLAUDE_API, ClaudeApi,
-    CleanupConfig, Config, NO_BOT, NotifyConfig, ORCHESTRATOR_VARIABLE, Permissions, SessionConfig,
-    SetupRecord, Storage, WorkerTiming,
+    CleanupConfig, Config, DECIDER_VALUE, NO_BOT, NotifyConfig, ORCHESTRATOR_VARIABLE, Permissions,
+    SessionConfig, SetupRecord, Storage, WorkerTiming,
 };
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, NO_ORCHESTRATOR, OnLimit,
@@ -241,6 +241,10 @@ impl JobDir {
     }
     pub fn pid_file(&self) -> PathBuf {
         self.root.join("worker.pid")
+    }
+    /// Written by a worker that hands its job to a newer program: the new worker waits for the locks.
+    pub fn handoff_file(&self) -> PathBuf {
+        self.root.join("worker.handoff")
     }
     pub fn worker_lock(&self) -> PathBuf {
         self.root.join("worker.lock")

@@ -73,6 +73,9 @@ struct PlanFile {
     roles: Roles,
     #[serde(default)]
     orchestrator: Option<String>,
+    /// `false`: a job that needs input stops for you instead of asking another model.
+    #[serde(default)]
+    auto_decide: Option<bool>,
     #[serde(default)]
     fallback: Vec<Role>,
     #[serde(default)]
@@ -281,6 +284,7 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
         created: store::now(),
         roles: plan.roles,
         orchestrator: plan.orchestrator,
+        auto_decide: plan.auto_decide,
         fallback: plan.fallback,
         rules: plan.rules,
         phase_rules: plan.phase_rules,

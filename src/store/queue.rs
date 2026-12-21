@@ -17,6 +17,8 @@ pub enum Kind {
     Command,
     /// The orchestrator looks at a finished task and steers the work that follows.
     Check,
+    /// A session decides what the blocked tasks need, so that the job does not wait for the user.
+    Decide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

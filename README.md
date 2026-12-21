@@ -44,7 +44,7 @@ autopilot update           # install the latest one
 autopilot config set auto-update true   # or install a newer release by itself, once a day
 ```
 
-Nothing is replaced unless the download matches its checksum, reports the version asked for, and **can read your settings** (run it in your project folder, so that the project's settings are checked too). `--version v0.2.1` picks a release; `--force` installs the same or an older one. Installed skills are renewed. A worker that is running keeps the old version until it restarts, so between tasks run `autopilot pause`, wait for it to end, then `autopilot resume`. `AUTOPILOT_RELEASES` names a mirror (`https` only).
+Nothing is replaced unless the download matches its checksum, reports the version asked for, and **can read your settings** (run it in your project folder, so that the project's settings are checked too). `--version v0.2.1` picks a release; `--force` installs the same or an older one. Installed skills are renewed. A running worker (0.7.1 or newer) starts the new version by itself as soon as none of its sessions runs, so no task is interrupted; an older worker needs `autopilot pause`, a wait until it ends, then `autopilot resume`. `AUTOPILOT_RELEASES` names a mirror (`https` only).
 
 Version 0.2.0 has no `update` command: run the installer above once to get a version that has it.
 
@@ -122,6 +122,12 @@ Work tasks keep their own agent and model, else those of the job (`"roles": {"wo
 - **It costs about one more session per task**, and these count toward `limits.max_sessions` (50 unless the job says more).
 - A check runs after the task is delivered, so a fix is a new task. Tasks of other lanes do not wait for it.
 - A worker that already runs takes the setting after `pause` and `resume`.
+
+## Blocked tasks are decided for you
+
+A session blocks a task when it needs a decision or information. Instead of stopping the job with "needs input", autopilot adds a `Decide` task first. A session of another model (the orchestrator if there is one, else the job's planning agent) reads each blocked task, decides as the user would, and opens it again with the decision written into its details (`autopilot task reopen <id> --note "..."`). It leaves a task blocked only when it needs something that only you can give, such as a password or an account. Each task is decided at most twice, so the job cannot loop.
+
+Turn it off with `autopilot config set auto-decide false` (`--project` for one project), or `"auto_decide": false` in a plan. `auto-decide` unset means on.
 
 ## Parallel work
 
@@ -216,7 +222,7 @@ Wherever a job would run `claude`, it now runs `claude-api` first: Claude Code w
 
 ```sh
 autopilot status           # progress, who works on what, the latest output
-autopilot status --watch   # the same, refreshed
+autopilot status --watch   # the same, refreshed (also --live)
 autopilot watch            # follow what the agents do, as it happens
 autopilot watch --task T2  # the last session of one task
 autopilot logs -f          # what the worker does
@@ -332,7 +338,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot about` | Show the version, the author and the repository link. |
 | `autopilot update [--check]` | Install the latest release, or only look for one. |
 | `autopilot job create --from plan.json [--start] [--worktree]` | Create a job. `autopilot schema` prints an example plan. |
-| `autopilot status [--all] [--watch]` | How far the job is. Tasks are shown in separate sections: being delivered, open in the order they run, blocked, and done with the newest first. A long section shows its first few. |
+| `autopilot status [--all] [--watch|--live]` | How far the job is. Tasks are shown in separate sections: being delivered, open in the order they run, blocked, and done with the newest first. A long section shows its first few. |
 | `autopilot status --open` / `--blocked` / `--done` | One section in full (they can be combined). |
 | `autopilot watch [--task T2]` / `logs [-f]` | The agents' output / the worker log. |
 | `autopilot pause` / `resume` | Stop after the running sessions, and go on. `pause --all` for every job. |
@@ -366,6 +372,7 @@ Beyond the title, goal, acceptance and tasks, a plan can set:
 - `limits.max_sessions` and `max_hours` can be `"unlimited"`. They count from one start of the worker.
 - `rules`: instructions for every session. By default sessions do not commit or push (outside Perforce and job worktrees), and do not discard changes they did not make. These are instructions to the agent, not a sandbox.
 - `verify`: a command that must pass before the job is complete.
+- `auto_decide`: `false` makes a job with blocked tasks wait for you.
 - `limits`: `max_sessions`, `max_hours`, `session_minutes`, `max_attempts`, `max_review_rounds`, `max_no_progress`, `verify_minutes`, `max_parallel`.
 - `hooks`: `worktree_setup`, `before_session`, `after_task`, `after_job`. When a `before_session` hook exits with a code other than 0, no agent starts. The worker sends one note with the end of the hook's output and tries again, after 1 minute at first and then after growing delays of up to 30 minutes. Such a try costs no session, attempt or session number. It ends when the hook succeeds, you stop the job, or the job reaches `max_hours`.
 

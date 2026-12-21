@@ -33,6 +33,10 @@ pub struct Job {
     /// The orchestrator of this job, as `agent` or `agent/model`, or `off`. Unset: the one of the settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator: Option<String>,
+    /// Whether blocked tasks are decided by another model before the job stops for the user. Unset: the
+    /// setting of the same name, which is on unless it says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_decide: Option<bool>,
     /// Agents to use, in order, while the chosen agent is at its usage limit.
     #[serde(default)]
     pub fallback: Vec<Role>,
@@ -77,6 +81,11 @@ impl Job {
             .as_ref()
             .or(config.orchestrator.as_ref())?;
         (value != NO_ORCHESTRATOR).then(|| agent_and_model(value))
+    }
+
+    /// Another model decides blocked tasks, so that the job does not stop to ask the user.
+    pub fn auto_decide(&self, config: &super::Config) -> bool {
+        self.auto_decide.or(config.auto_decide).unwrap_or(true)
     }
 
     pub fn project(&self) -> &PathBuf {

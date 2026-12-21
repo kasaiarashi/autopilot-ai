@@ -1000,7 +1000,10 @@ fn agent_session(
     );
     let mut environment = shared.environment(task_id, &place.lane, number)?;
     environment.extend(chosen.environment.iter().cloned());
-    if leads {
+    if task.is_some_and(|t| t.kind == Kind::Decide) {
+        // Lets it open blocked tasks again, with its decision.
+        environment.push((ORCHESTRATOR_VARIABLE.into(), store::DECIDER_VALUE.into()));
+    } else if leads {
         // Lets it change the tasks that wait.
         environment.push((ORCHESTRATOR_VARIABLE.into(), "1".into()));
     }

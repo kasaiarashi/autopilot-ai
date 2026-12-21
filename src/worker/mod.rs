@@ -25,6 +25,7 @@ use chrono::{DateTime, Local};
 use limit::Limit;
 use session::{Chosen, Held, Outcome, Phase, Place, Shared, Spec, remove_if_present, stamp};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -70,6 +71,9 @@ struct DeliveryRetry {
     stuck: Option<String>,
 }
 
+/// How long a worker that takes over waits for the old one to let go of its locks.
+const HANDOFF_WAIT: Duration = Duration::from_secs(60);
+
 const TEMP_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
 /// How much of a hook's output goes into the note. Its end says what went wrong.
@@ -88,15 +92,30 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     let project = Project::new(job.project());
     store::require_trust(home, &project)?;
     let config = Config::for_project(home, &project)?;
-    let Some(_job_lock) = store::try_lock(&dir.worker_lock())? else {
+    // A worker that was started by the one before it, for a newer program, waits until that one lets go.
+    let handed_over = dir.handoff_file().exists();
+    let lock = |path: &std::path::Path| -> Result<Option<store::Lock>> {
+        let began = Instant::now();
+        loop {
+            if let Some(lock) = store::try_lock(path)? {
+                return Ok(Some(lock));
+            }
+            if !handed_over || began.elapsed() > HANDOFF_WAIT {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let Some(_job_lock) = lock(&dir.worker_lock())? else {
         bail!("a worker already runs job {}", job.id);
     };
-    let Some(_directory_lock) = store::try_lock(&home.directory_lock(&job.workdir))? else {
+    let Some(_directory_lock) = lock(&home.directory_lock(&job.workdir))? else {
         bail!(
             "another worker already runs in {} (see `autopilot status --all`)",
             job.workdir.display()
         );
     };
+    remove_if_present(&dir.handoff_file())?;
     check_patterns(&job, &config)?;
     // The same for a worker that the user runs from inside a worktree. A missing project folder is
     // reported later, by the check of the working directory.
@@ -126,6 +145,8 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         review_rounds: 0,
         no_progress: 0,
         backoff: HashMap::new(),
+        decided: HashMap::new(),
+        restart: None,
         retry_at: HashMap::new(),
         hook_outage: None,
         delivery: DeliveryRetry::default(),
@@ -156,6 +177,9 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     };
     // After an error, sessions can still run. They end before the worker does.
     worker.drain();
+    if let Some(program) = worker.restart.take() {
+        return worker.hand_over(&program);
+    }
     let status = finish.status;
     worker.end(finish)?;
     remove_if_present(&dir.pid_file())?;
@@ -201,6 +225,10 @@ struct Worker {
     no_progress: u32,
     /// The growing delay of a lane whose sessions fail fast.
     backoff: HashMap<String, u64>,
+    /// How often another model has decided a blocked task.
+    decided: HashMap<String, u32>,
+    /// A newer program was installed: the worker hands the job to it.
+    restart: Option<std::path::PathBuf>,
     retry_at: HashMap<String, Instant>,
     /// Set while a `before_session` hook fails or Perforce is not ready.
     hook_outage: Option<HookOutage>,
@@ -215,6 +243,9 @@ struct Worker {
     waiting_note: bool,
     last_heartbeat: Instant,
 }
+
+/// How often a blocked task goes to another model before it is left to the user.
+const MAX_DECISIONS: u32 = 2;
 
 impl Worker {
     fn main_loop(&mut self) -> Result<Finish> {
@@ -258,6 +289,14 @@ impl Worker {
             {
                 return Ok(finish);
             }
+            // Between sessions, so that no task is interrupted.
+            if self.state.running.is_empty()
+                && !paused
+                && let Some(program) = crate::cli::update::newer_installed(&shared.home)
+            {
+                self.restart = Some(program);
+                return Ok(Finish::new(self.state.status, "handed over"));
+            }
             if !shared.stop_requested() && !paused {
                 match self.limit_reached() {
                     None => {
@@ -280,6 +319,25 @@ impl Worker {
                 Err(_) => self.heartbeat(),
             }
         }
+    }
+
+    /// Starts the newer program as the job's worker and ends this one without a word: the job goes on, and
+    /// no task is touched, because no session runs.
+    fn hand_over(&mut self, program: &std::path::Path) -> Result<JobStatus> {
+        let shared = self.shared.clone();
+        shared.log(&format!(
+            "a newer autopilot is installed: handing the job over to {}",
+            program.display()
+        ));
+        self.save_state()?;
+        store::write_atomic(&shared.dir.handoff_file(), "handoff\n")?;
+        // The new worker waits for the locks that this one drops when it returns.
+        if let Err(error) = detach::start(program, &["run", &shared.job.id], shared.job.project()) {
+            remove_if_present(&shared.dir.handoff_file())?;
+            return Err(error).context("cannot start the newer program; the worker ends here");
+        }
+        remove_if_present(&shared.dir.pid_file())?;
+        Ok(self.state.status)
     }
 
     fn limit_reached(&self) -> Option<String> {
@@ -357,7 +415,7 @@ impl Worker {
                 continue;
             }
             // A check changes no files, like planning.
-            let phase = if matches!(task.kind, Kind::Plan | Kind::Check) {
+            let phase = if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide) {
                 Phase::Plan
             } else {
                 Phase::Work
@@ -397,9 +455,9 @@ impl Worker {
         let tasks = queue.tasks()?;
         if tasks.iter().any(|t| t.status == Status::Delivering) {
             if let Some(first) = &self.delivery.stuck {
-                return Ok(Some(self.unfinished(&format!(
+                return self.end_or_decide(&format!(
                     "finished tasks cannot be delivered before the blocked task {first}"
-                ))?));
+                ));
             }
             // A delivery that just succeeded has freed other tasks: the next round sees them.
             if self.delivery.next_try.is_some() {
@@ -419,17 +477,16 @@ impl Worker {
             }
         }
         if tasks.iter().any(is_waiting) {
-            return Ok(Some(self.unfinished(
-                "the remaining tasks wait for work that is blocked or not merged",
-            )?));
+            return self
+                .end_or_decide("the remaining tasks wait for work that is blocked or not merged");
         }
         if shared.job.standing.is_none()
             && self.review_rounds >= shared.job.limits.max_review_rounds
         {
-            return Ok(Some(self.unfinished(&format!(
+            return self.end_or_decide(&format!(
                 "the goal was not confirmed after {} review rounds",
                 self.review_rounds
-            ))?));
+            ));
         }
         match self.choose_agent(Phase::Review, None)? {
             Choice::Ready(chosen) => self.start(Phase::Review, None, Some(*chosen), false)?,
@@ -718,7 +775,7 @@ impl Worker {
                     return Ok(Some(finish));
                 }
             } else if outcome.succeeded && outcome.added == 0 && !self.blocked_tasks()?.is_empty() {
-                return Ok(Some(self.unfinished("blocked tasks keep the goal open")?));
+                return self.end_or_decide("blocked tasks keep the goal open");
             }
         }
 
@@ -733,10 +790,10 @@ impl Worker {
         self.save_state()?;
         if self.no_progress >= shared.job.limits.max_no_progress {
             self.drain();
-            return Ok(Some(self.unfinished(&format!(
+            return self.end_or_decide(&format!(
                 "{} sessions in a row finished no task",
                 self.no_progress
-            ))?));
+            ));
         }
 
         if !outcome.reported && !outcome.succeeded && outcome.failed_fast {
@@ -880,6 +937,61 @@ impl Worker {
         Ok(Some(Finish::new(JobStatus::Completed, summary.trim())))
     }
 
+    /// The end of a job that is not complete, unless another model can still decide what blocks it.
+    fn end_or_decide(&mut self, why: &str) -> Result<Option<Finish>> {
+        if self.add_decision()? {
+            return Ok(None);
+        }
+        Ok(Some(self.unfinished(why)?))
+    }
+
+    /// Adds a task for another model to decide the blocked tasks, so that the job does not stop to ask
+    /// the user. A task is decided at most `MAX_DECISIONS` times. Returns whether it added one.
+    fn add_decision(&mut self) -> Result<bool> {
+        let shared = self.shared.clone();
+        if !shared.job.auto_decide(&shared.config) || shared.stop_requested() {
+            return Ok(false);
+        }
+        let blocked: Vec<Task> = self
+            .blocked_tasks()?
+            .into_iter()
+            .filter(|t| t.kind != Kind::Decide)
+            .filter(|t| self.decided.get(&t.id).copied().unwrap_or(0) < MAX_DECISIONS)
+            .collect();
+        if blocked.is_empty() {
+            return Ok(false);
+        }
+        let mut details = String::new();
+        for task in &blocked {
+            *self.decided.entry(task.id.clone()).or_default() += 1;
+            let _ = write!(
+                details,
+                "### {} — {}\nBlocked because: {}\n",
+                task.id,
+                task.title,
+                task.result.trim()
+            );
+            for (name, value) in [("Details", &task.details), ("Acceptance", &task.acceptance)] {
+                if !value.trim().is_empty() {
+                    let _ = writeln!(details, "{name}: {}", value.trim());
+                }
+            }
+            details.push('\n');
+        }
+        shared.log(&format!(
+            "{} blocked tasks: another model decides them instead of waiting for the user",
+            blocked.len()
+        ));
+        shared.dir.queue().add(NewTask {
+            title: format!("Decide {} blocked tasks", blocked.len()),
+            kind: Kind::Decide,
+            details,
+            priority: true,
+            ..Default::default()
+        })?;
+        Ok(true)
+    }
+
     /// The end of a job that is not complete: it needs the user when tasks are blocked, else it failed.
     fn unfinished(&self, why: &str) -> Result<Finish> {
         let blocked = self.blocked_tasks()?;
@@ -961,7 +1073,9 @@ impl Worker {
         };
         let phase = match &task {
             None => Phase::Review,
-            Some(task) if matches!(task.kind, Kind::Plan | Kind::Check) => Phase::Plan,
+            Some(task) if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide) => {
+                Phase::Plan
+            }
             Some(_) => Phase::Work,
         };
         let successor = (shared.job.on_limit == OnLimit::Reassign || agent == CLAUDE_API)

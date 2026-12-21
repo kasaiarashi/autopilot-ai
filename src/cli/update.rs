@@ -264,6 +264,21 @@ fn renew_skills(home: &Home, program: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the last `update` installed: the version, then the program's path.
+fn installed_file(home: &Home) -> PathBuf {
+    home.root().join("installed-program")
+}
+
+/// The program that `autopilot update` installed, when it is newer than the running one. A worker that
+/// has no session running starts it in its own place.
+pub fn newer_installed(home: &Home) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(installed_file(home)).ok()?;
+    let mut lines = text.lines();
+    let version = numbers(lines.next()?).ok()?;
+    let program = PathBuf::from(lines.next()?);
+    (version > numbers(CURRENT).ok()? && program.is_file()).then_some(program)
+}
+
 pub fn update(home: &Home, options: Options) -> Result<()> {
     let base = releases()?;
     let tag = match &options.version {
@@ -329,6 +344,11 @@ pub fn update(home: &Home, options: Options) -> Result<()> {
             program.display()
         ))
     );
+    // Workers that run switch to this program by themselves, between two sessions.
+    let _ = store::write_atomic(
+        &installed_file(home),
+        &format!("{version}\n{}\n", program.display()),
+    );
     renew_skills(home, &program)?;
     let running: Vec<String> = home
         .list_jobs()?
@@ -341,7 +361,7 @@ pub fn update(home: &Home, options: Options) -> Result<()> {
         say!(
             "{}",
             ui::warn(format!(
-                "Workers that run keep the old version until they restart, while their sessions already use the new one. Between tasks, for each of {}: `autopilot pause <job>`, wait for it to end, then `autopilot resume <job>`.",
+                "Running workers ({}) start the new version by themselves as soon as no session of theirs runs; no task is interrupted. A worker older than 0.7.1 cannot: for it, `autopilot pause <job>`, wait for it to end, then `autopilot resume <job>`.",
                 running.join(", ")
             ))
         );

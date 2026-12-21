@@ -60,6 +60,10 @@ fn main() {
             the_orchestrator_checks_each_task,
         ),
         (
+            "blocked_tasks_are_decided_by_another_model",
+            blocked_tasks_are_decided_by_another_model,
+        ),
+        (
             "the_api_key_is_used_first_then_the_plan",
             the_api_key_is_used_first_then_the_plan,
         ),
@@ -352,6 +356,14 @@ fn fake_agent(arguments: &[String]) -> i32 {
             report(&["task", "done", &task, "--result", "fixed"]);
         }
         "block" => report(&["task", "block", &task, "--reason", "need a key"]),
+        // Decides the blocked tasks in place of the user.
+        "decide" => {
+            assert!(prompt.contains("decide the blocked tasks"));
+            let queue = home.join("blocked-id");
+            let id = fs::read_to_string(queue).unwrap();
+            report(&["task", "reopen", id.trim(), "--note", "use the test key"]);
+            report(&["task", "done", &task, "--no-changes", "--result", "decided"]);
+        }
         "complete" => {
             assert!(prompt.contains("final review"));
             report(&["job", "complete", "--summary", "all checked"]);
@@ -1135,7 +1147,7 @@ fn a_failed_verify_reopens_the_task() {
 
 fn silent_sessions_block_the_task() {
     let rig = Rig::new();
-    let job = rig.create(serde_json::json!({}));
+    let job = rig.create(serde_json::json!({ "auto_decide": false }));
     rig.script(&[
         "fake nothing",
         "fake nothing",
@@ -1216,6 +1228,41 @@ fn the_orchestrator_checks_each_task() {
         2
     );
     assert!(tasks(&job).iter().all(|t| !t.needs_check));
+}
+
+fn blocked_tasks_are_decided_by_another_model() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&[
+        "fake block",
+        "fake nothing",
+        "fake decide",
+        "fake done",
+        "fake complete",
+    ]);
+    // The first task is T1 or whatever the rig names it: the fake decider reads its id from this file.
+    fs::write(rig.home.join("blocked-id"), tasks(&job)[0].id.clone()).unwrap();
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let all = tasks(&job);
+    assert!(all.iter().any(|t| t.kind == autopilot::store::Kind::Decide));
+    let first = all.iter().find(|t| t.id == "T1").unwrap();
+    assert_eq!(first.status, Status::Done);
+    assert!(
+        first.details.contains("use the test key"),
+        "{}",
+        first.details
+    );
+
+    // With the setting off, the same job waits for the user.
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({ "auto_decide": false }));
+    rig.script(&["fake block", "fake nothing"]);
+    assert_eq!(rig.run(&job), JobStatus::NeedsInput);
+    assert!(
+        tasks(&job)
+            .iter()
+            .all(|t| t.kind != autopilot::store::Kind::Decide)
+    );
 }
 
 fn no_credit_and_no_fallback_fails() {
@@ -2669,7 +2716,7 @@ fn perforce_others_files_are_caught() {
         println!("  (skipped: set AUTOPILOT_TEST_P4D to a p4d program)");
         return;
     }
-    let job = rig.create(serde_json::json!({ "perforce": "changelist" }));
+    let job = rig.create(serde_json::json!({ "perforce": "changelist", "auto_decide": false }));
     rig.script(&["fake p4-grab", "fake nothing"]);
     assert_eq!(rig.run(&job), JobStatus::NeedsInput);
     let task = &tasks(&job)[0];

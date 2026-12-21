@@ -1,6 +1,6 @@
 [package]
 name = "autopilot"
-version = "0.7.0"
+version = "0.7.1"
 authors = ["Krishna Teja Mekala"]
 edition = "2024"
 description = "Runs AI coding agents unattended until a task is complete"
@@ -35,7 +35,7 @@ tempfile = "3.27.0"
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console"] }
 
 [[test]]
 name = "loop"

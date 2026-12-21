@@ -6,7 +6,7 @@ mod bot;
 mod create;
 mod import;
 mod session;
-mod update;
+pub mod update;
 mod view;
 
 use crate::agents;
@@ -288,7 +288,7 @@ struct StatusArgs {
     #[arg(long, conflicts_with_all = ["all", "open", "blocked", "done", "watch"])]
     compact: bool,
     /// Refresh every few seconds until the worker ends
-    #[arg(short, long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "3")]
+    #[arg(short, long, visible_alias = "live", value_name = "SECONDS", num_args = 0..=1, default_missing_value = "3")]
     watch: Option<u64>,
 }
 
@@ -309,7 +309,7 @@ enum ConfigCommand {
     /// Show the settings (webhook URLs and keys are hidden)
     Show,
     /// Change a setting: teams-webhook, slack-webhook, ntfy-url, ntfy-token, default-agent,
-    /// orchestrator, fallback-agents, claude-api-key, claude-api-key-command, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
+    /// orchestrator, auto-decide, fallback-agents, claude-api-key, claude-api-key-command, perforce, session-permissions, temp-dir, state-dir, notify-command, picture-dir, low-priority, worktree-dir, heartbeat-minutes, desktop-notifications, auto-update, keep-sessions, log-days, job-days or max-transcript-mb
     Set {
         key: String,
         /// The value, or `-` to read it from standard input (keeps a URL out of the shell history)
@@ -1720,8 +1720,34 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
         }
         TaskCommand::Reopen { id, note, job } => {
-            refuse_inside_session("reopen tasks")?;
-            open(job)?.1.reopen(&id, &note)?;
+            // A session that decides blocked tasks may open them again, with its decision.
+            let deciding = std::env::var(store::ORCHESTRATOR_VARIABLE)
+                .is_ok_and(|v| v == store::DECIDER_VALUE);
+            if !deciding {
+                refuse_inside_session("reopen tasks")?;
+            }
+            let (_, queue) = open(job)?;
+            if deciding {
+                let decision = note.trim();
+                if decision.is_empty() {
+                    bail!("give the decision with --note");
+                }
+                let task = queue.get(&id)?;
+                if task.status != Status::Blocked {
+                    bail!("only a blocked task can be decided");
+                }
+                queue.reopen(&id, "")?;
+                queue.update(&id, |t| {
+                    t.details = format!(
+                        "{}\n\n### Decision (the user was not asked)\nIt was blocked: {}\nDecided: {decision}",
+                        t.details.trim_end(),
+                        task.result.trim()
+                    );
+                    Ok(())
+                })?;
+            } else {
+                queue.reopen(&id, &note)?;
+            }
             say!("{}", ui::ok(format!("Task {id} is open again.")));
         }
     }
@@ -2185,6 +2211,14 @@ fn set_value(config: &mut Config, key: &str, value: Option<String>) -> Result<()
         "temp-dir" => config.temp_dir = value,
         "notify-command" => config.notify.command = value,
         "picture-dir" => config.notify.picture_dir = value,
+        "auto-decide" => {
+            config.auto_decide = match value.as_deref() {
+                None => None,
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                Some(_) => bail!("auto-decide is true or false"),
+            }
+        }
         "low-priority" => {
             config.low_priority = match value.as_deref() {
                 None | Some("false") => false,
@@ -2436,6 +2470,15 @@ fn doctor(home: &Home) -> Result<()> {
     if let Some(lead) = &config.orchestrator {
         say!("  {} {lead}", paint(DIM, "orchestrator:"));
     }
+    say!(
+        "  {} {}",
+        paint(DIM, "auto-decide:"),
+        if config.auto_decide.unwrap_or(true) {
+            "on: blocked tasks go to another model before a job asks you"
+        } else {
+            "off: a job with blocked tasks waits for you"
+        }
+    );
     if config.claude_api.is_set() {
         say!(
             "  {} claude-api (your API key) runs before claude",

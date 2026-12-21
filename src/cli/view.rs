@@ -563,12 +563,47 @@ pub fn compact(dir: &JobDir, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Clears the screen and moves to its top. In a pipe nothing is cleared, so that a file gets whole frames.
+/// The code is written past `anstream`, which drops every code but colors where it cannot tell that the
+/// terminal understands it.
+fn clear_screen() {
+    use std::io::IsTerminal;
+    let mut out = std::io::stdout();
+    if !out.is_terminal() || !enable_terminal_codes() {
+        return;
+    }
+    let _ = out.write_all(b"\x1b[2J\x1b[3J\x1b[H");
+    let _ = out.flush();
+}
+
+/// Windows consoles must be asked to understand the codes. Other systems always do.
+fn enable_terminal_codes() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+            SetConsoleMode,
+        };
+        // SAFETY: plain calls on this process's own output handle.
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut mode = 0;
+            GetConsoleMode(handle, &mut mode) != 0
+                && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                    || SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// Shows the status again and again until the worker ends.
 pub fn watch_status(dir: &JobDir, home: &Home, seconds: u64) -> Result<()> {
     loop {
         let running = dir.is_running();
-        // Clears the screen and moves to its top. anstream drops this in a pipe.
-        anstream::print!("\u{1b}[2J\u{1b}[H");
+        clear_screen();
         status(dir, home)?;
         if !running {
             return Ok(());

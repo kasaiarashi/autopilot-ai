@@ -30,6 +30,8 @@ pub enum Status {
     Delivering,
     Done,
     Blocked,
+    /// Closed without work. It does not count as done.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,48 +213,71 @@ impl Queue {
     }
 
     /// Moves an open task to stand right before or behind another task. A task that runs, or that waits
-    /// to be checked or delivered, stays where it is.
-    pub fn move_task(&self, id: &str, to: Place) -> Result<Moved> {
+    /// to be checked or delivered, stays where it is. With `drop_dependency` the task forgets what it
+    /// waited for, so that it may stand in front of it.
+    pub fn move_task(&self, id: &str, to: Place, drop_dependency: bool) -> Result<Moved> {
+        self.mutate(|tasks| move_in(tasks, id, &to, drop_dependency))
+    }
+
+    /// Moves several open tasks in one change, all or none. They stand together in the order given.
+    pub fn move_tasks(
+        &self,
+        ids: &[String],
+        to: Place,
+        drop_dependency: bool,
+    ) -> Result<Vec<Moved>> {
         self.mutate(|tasks| {
-            let from = position(tasks, id)?;
-            match tasks[from].status {
-                Status::Open => {}
-                Status::Active | Status::Reported | Status::Delivering => bail!(
-                    "task '{}' is running or waits to be checked or delivered: it stays where it is",
-                    tasks[from].id
-                ),
-                Status::Done | Status::Blocked => bail!(
-                    "task '{}' is finished. Open it again first (`task reopen`) to run it again",
-                    tasks[from].id
-                ),
+            let mut moved = Vec::new();
+            let mut previous: Option<String> = None;
+            for id in ids {
+                let place = match (&to, &previous) {
+                    (Place::After(_), Some(last)) => Place::After(vec![last.clone()]),
+                    _ => to.clone(),
+                };
+                moved.push(move_in(tasks, id, &place, drop_dependency)?);
+                previous = Some(id.trim().to_string());
             }
-            let mut task = tasks.remove(from);
-            let anchor = |tasks: &[Task], other: &str| -> Result<usize> {
-                if other.eq_ignore_ascii_case(&task.id) {
-                    bail!("a task cannot be moved next to itself");
-                }
-                position(tasks, other)
-            };
-            let at = match &to {
-                Place::Before(other) => anchor(tasks, other)?,
-                Place::After(others) => {
-                    let mut last = 0;
-                    for other in others {
-                        last = last.max(anchor(tasks, other)?);
-                    }
-                    last + 1
-                }
-                Place::Usual => bail!("give the task to move it next to"),
-            };
-            let moved = Moved {
-                was_priority: task.priority,
-            };
-            task.priority = false;
-            task.updated = now();
-            let id = task.id.clone();
-            tasks.insert(at, task);
-            check_ahead(tasks, &id)?;
             Ok(moved)
+        })
+    }
+
+    /// Sets what a task waits for. Nothing changes when a dependency does not exist or would stand
+    /// behind the task.
+    pub fn set_dependencies(&self, id: &str, depends_on: Vec<String>) -> Result<()> {
+        self.mutate(|tasks| {
+            let at = position(tasks, id)?;
+            let mut names = Vec::new();
+            for other in &depends_on {
+                let found = position(tasks, other)?;
+                if found == at {
+                    bail!("a task cannot wait for itself");
+                }
+                names.push(tasks[found].id.clone());
+            }
+            let me = tasks[at].id.clone();
+            tasks[at].depends_on = names;
+            tasks[at].updated = now();
+            check_ahead(tasks, &me)?;
+            check_lane_order(tasks)
+        })
+    }
+
+    /// Closes a task that waits (or is blocked) without counting it as done work.
+    pub fn cancel(&self, id: &str, reason: &str) -> Result<()> {
+        self.update(id, |task| {
+            match task.status {
+                Status::Open | Status::Blocked => {}
+                Status::Active | Status::Reported | Status::Delivering => bail!(
+                    "task '{}' is running or waits to be checked or delivered: it cannot be cancelled now",
+                    task.id
+                ),
+                Status::Done | Status::Cancelled => {
+                    bail!("task '{}' is already finished", task.id)
+                }
+            }
+            task.status = Status::Cancelled;
+            task.result = reason.to_string();
+            Ok(())
         })
     }
 
@@ -328,6 +353,52 @@ impl Queue {
         write_json(&self.path, &file)?;
         Ok(value)
     }
+}
+
+/// Moves one open task inside the list.
+fn move_in(tasks: &mut Vec<Task>, id: &str, to: &Place, drop_dependency: bool) -> Result<Moved> {
+    let from = position(tasks, id)?;
+    match tasks[from].status {
+        Status::Open => {}
+        Status::Active | Status::Reported | Status::Delivering => bail!(
+            "task '{}' is running or waits to be checked or delivered: it stays where it is",
+            tasks[from].id
+        ),
+        Status::Done | Status::Blocked | Status::Cancelled => bail!(
+            "task '{}' is finished. Open it again first (`task reopen`) to run it again",
+            tasks[from].id
+        ),
+    }
+    let mut task = tasks.remove(from);
+    let anchor = |tasks: &[Task], other: &str| -> Result<usize> {
+        if other.eq_ignore_ascii_case(&task.id) {
+            bail!("a task cannot be moved next to itself");
+        }
+        position(tasks, other)
+    };
+    let at = match to {
+        Place::Before(other) => anchor(tasks, other)?,
+        Place::After(others) => {
+            let mut last = 0;
+            for other in others {
+                last = last.max(anchor(tasks, other)?);
+            }
+            last + 1
+        }
+        Place::Usual => bail!("give the task to move it next to"),
+    };
+    let moved = Moved {
+        was_priority: task.priority,
+    };
+    task.priority = false;
+    if drop_dependency {
+        task.depends_on.clear();
+    }
+    task.updated = now();
+    let id = task.id.clone();
+    tasks.insert(at, task);
+    check_ahead(tasks, &id)?;
+    Ok(moved)
 }
 
 /// Where a task stands in the list.
@@ -409,17 +480,16 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
     // A task that waits for a delivery is passed over: the queue goes on without it.
     let passed_over = |task: &Task| {
         task.depends_on.iter().any(delivering)
-            || task
-                .waits_for
-                .iter()
-                .any(|id| find_task(id).is_some_and(|t| t.status != Status::Done))
+            || task.waits_for.iter().any(|id| {
+                find_task(id).is_some_and(|t| !matches!(t.status, Status::Done | Status::Cancelled))
+            })
     };
     let satisfied = |task: &Task, id: &String| {
         let Some(needed) = tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id)) else {
             return true;
         };
         // From another lane, the work counts only after it reached the main lane.
-        needed.status == Status::Done
+        matches!(needed.status, Status::Done | Status::Cancelled)
             && (needed.lane == task.lane
                 || needed.lane.is_empty()
                 || (!unmerged(&needed.lane)
@@ -755,11 +825,13 @@ mod tests {
     #[test]
     fn moving_a_task_changes_what_runs_next() {
         let (_dir, queue) = three();
-        queue.move_task("T3", Place::Before("T1".into())).unwrap();
+        queue
+            .move_task("T3", Place::Before("T1".into()), false)
+            .unwrap();
         assert_eq!(order_of(&queue), ["T3", "T1", "T2"]);
         assert_eq!(ready_ids(&queue, &[]), ["T3"]);
         queue
-            .move_task("T3", Place::After(vec!["T2".into()]))
+            .move_task("T3", Place::After(vec!["T2".into()]), false)
             .unwrap();
         assert_eq!(order_of(&queue), ["T1", "T2", "T3"]);
         // A priority task that is moved stops being one: where it stands decides.
@@ -770,7 +842,7 @@ mod tests {
         queue.add(order).unwrap();
         assert_eq!(order_of(&queue)[0], "T4");
         let moved = queue
-            .move_task("T4", Place::After(vec!["T2".into()]))
+            .move_task("T4", Place::After(vec!["T2".into()]), false)
             .unwrap();
         assert!(moved.was_priority);
         assert!(!queue.get("T4").unwrap().priority);
@@ -788,19 +860,27 @@ mod tests {
         queue.add(two).unwrap();
         queue.add(named("three")).unwrap();
         // Two before one: two would wait for ever.
-        assert!(queue.move_task("T2", Place::Before("T1".into())).is_err());
+        assert!(
+            queue
+                .move_task("T2", Place::Before("T1".into()), false)
+                .is_err()
+        );
         // One behind two: two waits for one, so one cannot go behind it.
         assert!(
             queue
-                .move_task("T1", Place::After(vec!["T2".into()]))
+                .move_task("T1", Place::After(vec!["T2".into()]), false)
                 .is_err()
         );
         assert_eq!(order_of(&queue), ["T1", "T2", "T3"], "both stayed");
-        assert!(queue.move_task("T3", Place::Before("T3".into())).is_err());
+        assert!(
+            queue
+                .move_task("T3", Place::Before("T3".into()), false)
+                .is_err()
+        );
         // Only an open task moves.
         queue.claim("T1").unwrap();
         let error = queue
-            .move_task("T1", Place::After(vec!["T3".into()]))
+            .move_task("T1", Place::After(vec!["T3".into()]), false)
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("stays where it is"),
@@ -809,7 +889,7 @@ mod tests {
         queue.finish("T1", Status::Done, "ok").unwrap();
         assert!(
             queue
-                .move_task("T1", Place::After(vec!["T3".into()]))
+                .move_task("T1", Place::After(vec!["T3".into()]), false)
                 .is_err()
         );
     }
@@ -842,5 +922,74 @@ mod tests {
         let tasks = queue.tasks().unwrap();
         let ids: std::collections::HashSet<_> = tasks.iter().map(|t| t.id.clone()).collect();
         assert_eq!((tasks.len(), ids.len()), (80, 80));
+    }
+
+    #[test]
+    fn several_tasks_move_together_in_the_order_given() {
+        let (_dir, queue) = three();
+        queue
+            .move_tasks(
+                &["T3".into(), "T2".into()],
+                Place::Before("T1".into()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(order_of(&queue), ["T3", "T2", "T1"]);
+        queue
+            .move_tasks(
+                &["T1".into(), "T3".into()],
+                Place::After(vec!["T2".into()]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(order_of(&queue), ["T2", "T1", "T3"]);
+        // All or none.
+        assert!(
+            queue
+                .move_tasks(
+                    &["T2".into(), "nope".into()],
+                    Place::After(vec!["T3".into()]),
+                    false
+                )
+                .is_err()
+        );
+        assert_eq!(order_of(&queue), ["T2", "T1", "T3"]);
+    }
+
+    #[test]
+    fn a_dependency_can_be_changed_or_dropped_with_the_move() {
+        let (_dir, queue) = three();
+        queue.set_dependencies("T1", vec!["T3".into()]).unwrap_err();
+        queue.set_dependencies("T3", vec!["T1".into()]).unwrap();
+        assert_eq!(queue.get("T3").unwrap().depends_on, ["T1"]);
+        let error = queue
+            .move_task("T3", Place::Before("T1".into()), false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("behind it"), "{error:#}");
+        queue
+            .move_task("T3", Place::Before("T1".into()), true)
+            .unwrap();
+        assert!(queue.get("T3").unwrap().depends_on.is_empty());
+        queue.set_dependencies("T3", vec!["T2".into()]).unwrap_err();
+        queue.set_dependencies("T3", vec![]).unwrap();
+        assert!(queue.set_dependencies("T3", vec!["nope".into()]).is_err());
+        assert!(queue.set_dependencies("T3", vec!["T3".into()]).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_task_does_not_count_as_done_and_frees_what_waits() {
+        let (_dir, queue) = three();
+        queue.set_dependencies("T2", vec!["T1".into()]).unwrap();
+        queue.cancel("T1", "not needed").unwrap();
+        let t1 = queue.get("T1").unwrap();
+        assert_eq!(t1.status, Status::Cancelled);
+        assert_eq!(t1.result, "not needed");
+        assert!(queue.cancel("T1", "").is_err());
+        assert_eq!(ready_ids(&queue, &[]), ["T2"]);
+        queue.claim("T2").unwrap();
+        assert!(
+            queue.cancel("T2", "").is_err(),
+            "a running task is not cancelled"
+        );
     }
 }

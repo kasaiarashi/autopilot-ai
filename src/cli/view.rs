@@ -508,6 +508,61 @@ pub fn json(dir: &JobDir, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The progress line and the tasks that run, nothing else.
+pub fn compact(dir: &JobDir, json: bool) -> Result<()> {
+    let state = dir.load_state()?;
+    let tasks = dir.queue().tasks()?;
+    let running = dir.is_running();
+    let (done, blocked) = counts(&tasks);
+    let count = |status| tasks.iter().filter(|t| t.status == status).count();
+    let active: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.status,
+                Status::Active | Status::Reported | Status::Delivering
+            )
+        })
+        .collect();
+    let open = count(Status::Open);
+    let cancelled = count(Status::Cancelled);
+    if json {
+        let value = serde_json::json!({
+            "job": dir.id,
+            "worker_running": running,
+            "state": state.status.label(),
+            "total": tasks.len(),
+            "done": done,
+            "blocked": blocked,
+            "cancelled": cancelled,
+            "open": open,
+            "running": active.iter().map(|t| serde_json::json!({"id": t.id, "title": t.title, "status": format!("{:?}", t.status).to_lowercase()})).collect::<Vec<_>>(),
+        });
+        say!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    let worker = if running {
+        "running"
+    } else {
+        state.status.label()
+    };
+    say!(
+        "{}: {done}/{} done · {} running · {open} open · {blocked} blocked{} · worker {worker}",
+        dir.id,
+        tasks.len(),
+        active.len(),
+        if cancelled > 0 {
+            format!(" · {cancelled} cancelled")
+        } else {
+            String::new()
+        }
+    );
+    for t in active {
+        say!("  {} {}", t.id, ui::clip(&t.title, 80));
+    }
+    Ok(())
+}
+
 /// Shows the status again and again until the worker ends.
 pub fn watch_status(dir: &JobDir, home: &Home, seconds: u64) -> Result<()> {
     loop {

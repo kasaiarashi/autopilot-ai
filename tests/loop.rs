@@ -96,6 +96,10 @@ fn main() {
             a_shared_setup_is_imported_offered_and_notes_say_who_sent_them,
         ),
         (
+            "tasks_are_read_edited_cancelled_and_listed_short",
+            tasks_are_read_edited_cancelled_and_listed_short,
+        ),
+        (
             "tasks_are_placed_moved_and_given_priority",
             tasks_are_placed_moved_and_given_priority,
         ),
@@ -1425,6 +1429,92 @@ fn queue_order(rig: &Rig) -> Vec<String> {
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
         .collect()
+}
+
+fn tasks_are_read_edited_cancelled_and_listed_short() {
+    let rig = Rig::new();
+    rig.create(serde_json::json!({
+        "tasks": [{ "title": "a", "details": "first" }, { "title": "b" }, { "title": "c" }]
+    }));
+    // show
+    assert_eq!(
+        rig.ok(&["task", "show", "T1", "--field", "details"]).trim(),
+        "first"
+    );
+    let shown: serde_json::Value =
+        serde_json::from_str(&rig.ok(&["task", "show", "T1", "--json"])).unwrap();
+    assert_eq!(shown["title"], "a");
+    assert!(rig.ok(&["task", "show", "T1"]).contains("details"));
+    assert!(
+        !rig.autopilot(&["task", "show", "T1", "--field", "nope"])
+            .status
+            .success()
+    );
+    // append, and text from standard input
+    rig.ok(&["task", "set", "T1", "--append-details", "second"]);
+    assert_eq!(
+        rig.ok(&["task", "show", "T1", "--field", "details"]).trim(),
+        "first\n\nsecond"
+    );
+    let output = with_input(
+        &mut rig.command(&["task", "set", "T1", "--append-details-file", "-"]),
+        "third\n",
+    );
+    assert!(output.status.success());
+    assert!(
+        rig.ok(&["task", "show", "T1", "--field", "details"])
+            .trim()
+            .ends_with("second\n\nthird")
+    );
+    // the dependency label
+    rig.ok(&["task", "add", "--id", "X", "--title", "x", "--after", "T3"]);
+    assert!(
+        !rig.autopilot(&["task", "move", "X", "--before", "T1"])
+            .status
+            .success()
+    );
+    rig.ok(&["task", "set", "X", "--no-dependency"]);
+    rig.ok(&["task", "move", "X", "--before", "T1"]);
+    assert_eq!(queue_order(&rig), ["X", "T1", "T2", "T3"]);
+    // A refused change changes nothing, not even the details that came with it.
+    let refused = rig.autopilot(&["task", "set", "T1", "--after", "T2", "--details", "x"]);
+    assert!(!refused.status.success());
+    assert!(
+        !rig.ok(&["task", "show", "T1", "--field", "details"])
+            .contains('x')
+    );
+    // several tasks in one move keep their order
+    rig.ok(&["task", "move", "T3", "T2", "--before", "X"]);
+    assert_eq!(queue_order(&rig), ["T3", "T2", "X", "T1"]);
+    rig.ok(&["task", "set", "T1", "--after", "T2"]);
+    assert_eq!(
+        rig.ok(&["task", "show", "T1", "--field", "depends_on"])
+            .trim(),
+        "T2"
+    );
+    // retitle and cancel
+    rig.ok(&["task", "retitle", "X", "new title"]);
+    assert_eq!(
+        rig.ok(&["task", "show", "X", "--field", "title"]).trim(),
+        "new title"
+    );
+    rig.ok(&["task", "cancel", "X", "--reason", "no longer needed"]);
+    assert_eq!(
+        rig.ok(&["task", "show", "X", "--field", "status"]).trim(),
+        "cancelled"
+    );
+    let status = rig.ok(&["status", "--compact"]);
+    assert!(status.contains("0/4 done"), "{status}");
+    // short listings
+    let order = rig.ok(&["task", "order", "--limit", "2"]);
+    assert_eq!(order.lines().count(), 2, "{order}");
+    let from: serde_json::Value =
+        serde_json::from_str(&rig.ok(&["task", "order", "--from", "T2", "--json"])).unwrap();
+    assert_eq!(from[0]["id"], "T2");
+    let list = rig.ok(&["task", "list", "--done", "--since", "1h", "--json"]);
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list[0]["id"], "X");
+    assert!(rig.ok(&["task", "list", "--id-prefix", "t"]).contains("T1"));
 }
 
 fn tasks_are_placed_moved_and_given_priority() {

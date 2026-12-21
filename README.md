@@ -565,6 +565,29 @@ autopilot task add --title "..." --priority           # runs before all other op
 autopilot task order "..." --after T4                 # right behind T4, when it is done, not before everything
 autopilot task move T9 --before T2                    # move an open task
 autopilot task move T9 --after T4
+autopilot task move T9 T10 T11 --after T4             # several at once, they keep the order given
+autopilot task move T9 --before T2 --drop-dependency  # the task forgets what it waited for, then moves
+```
+
+Read and change one task, without touching `tasks.json`:
+
+```sh
+autopilot task show T9                                # status, kind, agent, model, depends_on, details, result ...
+autopilot task show T9 --field result                 # one field, raw text (also --json for the whole task)
+autopilot task set T9 --after T4,T6                   # what it waits for (--no-dependency clears it)
+autopilot task set T9 --append-details "more text"    # added after a blank line (--append-details-file PATH)
+autopilot task set T9 --details-file notes.md         # also --acceptance-file; "-" reads standard input
+autopilot task retitle T9 "New title"
+autopilot task cancel T9 --reason "not needed"        # closed, not counted as done
+```
+
+Short answers for a script or a session that pays for every line:
+
+```sh
+autopilot task order --from T9 --limit 20 [--json]    # the open tasks as they run: id, status, model, title, depends_on
+autopilot status --compact [--json]                   # the progress line and the tasks that run
+autopilot task list --done --since 12h [--json]       # also --blocked, --running, --id-prefix CR-lights
+autopilot wait T9 --timeout 30m                       # returns when T9 is done (0), blocked or cancelled (2), or at the timeout (3)
 ```
 
 - A task without these options goes to the end. `--before` and `--priority` are for you, not for sessions.

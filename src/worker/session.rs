@@ -1187,7 +1187,7 @@ fn agent_session(
                     outcome.blocked = 1;
                     shared.notify_blocked(&now);
                 }
-                Status::Open | Status::Active | Status::Delivering => {}
+                Status::Open | Status::Active | Status::Delivering | Status::Cancelled => {}
             }
         }
         None => {

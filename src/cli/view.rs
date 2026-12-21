@@ -66,6 +66,47 @@ fn is_err(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "err")
 }
 
+/// A command that Codex runs is printed as `"<shell>.exe" -Command '<script>'` with doubled backslashes.
+/// The shell's long path hides the script, so it is cut off: `pwsh: <script>`.
+fn plain_command(text: &str) -> String {
+    let text = text.replace("\\\\", "\\");
+    let Some(rest) = text.strip_prefix('"') else {
+        return text;
+    };
+    let Some((program, arguments)) = rest.split_once('"') else {
+        return text;
+    };
+    let name = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .trim_end_matches(".exe");
+    let script = arguments
+        .trim_start()
+        .strip_prefix("-Command")
+        .or_else(|| arguments.trim_start().strip_prefix("/c"))
+        .or_else(|| arguments.trim_start().strip_prefix("-lc"))
+        .or_else(|| arguments.trim_start().strip_prefix("-c"))
+        .unwrap_or(arguments)
+        .trim();
+    format!("{name}: {}", script.trim_matches('\''))
+}
+
+/// One line of at most `limit` characters. A long one keeps its start and, longer, its end: a script
+/// begins with set-up that all scripts share, and ends with what it does.
+fn elide(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= limit || limit < 12 {
+        return ui::clip(&line, limit);
+    }
+    let head = limit / 3;
+    let tail = limit - head - 3;
+    let start: String = chars[..head].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{start} … {end}")
+}
+
 /// What Codex prints to standard error holds whole files and command output. Only its own lines are
 /// of use while watching: what it says (after `codex`), the commands it runs (after `exec`), and how
 /// they ended. `after_marker` carries over from the previous call.
@@ -76,7 +117,7 @@ fn progress_lines(lines: Vec<String>, after_marker: &mut bool) -> Vec<String> {
         let marker = matches!(text, "codex" | "exec");
         let ended = text.starts_with("succeeded in") || text.starts_with("failed in");
         if (*after_marker && !text.is_empty()) || ended {
-            let clipped = ui::clip(text, ui::width().saturating_sub(6));
+            let clipped = elide(&plain_command(text), ui::width().saturating_sub(6));
             kept.push(if ended {
                 format!("  {clipped}")
             } else {
@@ -838,6 +879,26 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_line_keeps_its_start_and_its_end() {
+        let line = format!("start {} end", "x ".repeat(100));
+        let shown = elide(&line, 40);
+        assert_eq!(shown.chars().count(), 40);
+        assert!(shown.starts_with("start") && shown.ends_with("end"));
+        assert_eq!(elide("short one", 40), "short one");
+    }
+
+    #[test]
+    fn a_shell_command_loses_its_wrapper_and_doubled_backslashes() {
+        let line =
+            r#""C:\\Users\\k\\pwsh.exe" -Command 'Get-Content -LiteralPath C:\\a\\b.md -Raw'"#;
+        assert_eq!(
+            plain_command(line),
+            r"pwsh: Get-Content -LiteralPath C:\a\b.md -Raw"
+        );
+        assert_eq!(plain_command("rg foo src"), "rg foo src");
+    }
 
     #[test]
     fn codex_progress_keeps_what_it_says_runs_and_ends_but_not_the_output() {

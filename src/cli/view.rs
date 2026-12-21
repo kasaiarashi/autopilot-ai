@@ -62,6 +62,46 @@ fn live_file(dir: &JobDir, number: u32) -> PathBuf {
     }
 }
 
+fn is_err(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "err")
+}
+
+/// What Codex prints to standard error holds whole files and command output. Only its own lines are
+/// of use while watching: what it says (after `codex`), the commands it runs (after `exec`), and how
+/// they ended. `after_marker` carries over from the previous call.
+fn progress_lines(lines: Vec<String>, after_marker: &mut bool) -> Vec<String> {
+    let mut kept = Vec::new();
+    for line in lines {
+        let text = line.trim();
+        let marker = matches!(text, "codex" | "exec");
+        let ended = text.starts_with("succeeded in") || text.starts_with("failed in");
+        if (*after_marker && !text.is_empty()) || ended {
+            let clipped = ui::clip(text, ui::width().saturating_sub(6));
+            kept.push(if ended {
+                format!("  {clipped}")
+            } else {
+                clipped
+            });
+        }
+        if !text.is_empty() {
+            *after_marker = marker;
+        }
+    }
+    kept
+}
+
+/// The last `count` lines that show what a session does.
+fn live_tail(path: &Path, count: usize) -> (Vec<String>, u64) {
+    if !is_err(path) {
+        return tail(path, count);
+    }
+    // Most of the file is output that is left out, so a longer stretch is read.
+    let (raw, length) = tail(path, count * 200);
+    let mut kept = progress_lines(raw, &mut false);
+    kept.drain(..kept.len().saturating_sub(count));
+    (kept, length)
+}
+
 /// The label of a job's state as shown to the user.
 fn shown_status(state: &JobState, running: bool) -> (String, anstyle::Style, &'static str) {
     // A worker that was killed or lost to a restart cannot record its end.
@@ -182,7 +222,7 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
             if let Some(line) = note.lines().next() {
                 say!("      {}", paint(CYAN, ui::clip(&clean(line), width - 6)));
             }
-            let (lines, _) = tail(&live_file(dir, session.number), LIVE_LINES);
+            let (lines, _) = live_tail(&live_file(dir, session.number), LIVE_LINES);
             for line in lines {
                 say!(
                     "      {}",
@@ -639,6 +679,8 @@ struct Follower {
     position: u64,
     /// The file that it follows, for `watch`.
     path: PathBuf,
+    /// For standard error files: the last line was `codex` or `exec`.
+    after_marker: bool,
 }
 
 impl Follower {
@@ -681,6 +723,7 @@ pub fn logs(dir: &JobDir, lines: usize, follow: bool) -> Result<()> {
     let mut follower = Follower {
         position: length,
         path: path.clone(),
+        after_marker: false,
     };
     loop {
         thread::sleep(FOLLOW_PAUSE);
@@ -734,7 +777,7 @@ pub fn watch(
                 None => live_file(dir, *number),
             };
             if !followers.contains_key(number) {
-                let (last, length) = tail(&path, lines);
+                let (last, length) = live_tail(&path, lines);
                 if length == 0 {
                     continue;
                 }
@@ -756,12 +799,17 @@ pub fn watch(
                     Follower {
                         position: length,
                         path: path.clone(),
+                        after_marker: false,
                     },
                 );
                 continue;
             }
             let follower = followers.get_mut(number).expect("inserted above");
-            for line in follower.read(&path) {
+            let mut new = follower.read(&path);
+            if is_err(&path) {
+                new = progress_lines(new, &mut follower.after_marker);
+            }
+            for line in new {
                 let prefix = if several {
                     let name = if task.is_empty() { "review" } else { task };
                     paint(MAGENTA, format!("[{name}] "))
@@ -784,5 +832,26 @@ pub fn watch(
         }
         announced = targets.is_empty();
         thread::sleep(FOLLOW_PAUSE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_progress_keeps_what_it_says_runs_and_ends_but_not_the_output() {
+        let text = "user\nRead the file x\ncodex\nI'll read the file.\nexec\nGet-Content x\n succeeded in 48ms:\n# header\nmore output\n\ncodex\nDone.\n";
+        let lines = text.lines().map(str::to_string).collect();
+        let kept = progress_lines(lines, &mut false);
+        assert_eq!(
+            kept,
+            [
+                "I'll read the file.",
+                "Get-Content x",
+                "  succeeded in 48ms:",
+                "Done."
+            ]
+        );
     }
 }

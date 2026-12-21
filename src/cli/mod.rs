@@ -2398,6 +2398,18 @@ fn doctor(home: &Home) -> Result<()> {
                 name,
                 paint(DIM, "not found")
             );
+            let folders =
+                std::env::var_os("PATH").map_or(0, |path| std::env::split_paths(&path).count());
+            say!(
+                "      {}",
+                paint(
+                    DIM,
+                    format!(
+                        "looked for {} in the {folders} folders of PATH. If it is installed, this terminal may hold an older PATH: open a new one",
+                        agent.commands.join(" or ")
+                    )
+                )
+            );
             continue;
         };
         let version = Program::new(&program)
@@ -2434,6 +2446,15 @@ fn doctor(home: &Home) -> Result<()> {
             ui::column(version.as_deref().unwrap_or("--version failed"), 24)
         );
         say!("      {}", paint(DIM, program.display()));
+        if integrate::skill_file(&agent, &user_home).is_some_and(|path| !path.exists()) {
+            say!(
+                "      {}",
+                paint(
+                    DIM,
+                    format!("install its skill: autopilot integrate {}", agent.name)
+                )
+            );
+        }
     }
     say!("\n{}", paint(HEADING, "SETTINGS"));
     let notifier = Notifier::from_config(&config, project.folder());

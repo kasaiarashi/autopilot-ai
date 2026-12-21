@@ -47,6 +47,21 @@ fn session_file(dir: &JobDir, number: u32, extension: &str) -> PathBuf {
         .join(format!("session-{number:04}.{extension}"))
 }
 
+/// Where to read what a session does. Claude writes its progress to the transcript (`.log`). Codex and
+/// other agents print theirs to standard error (`.err`) and only the final answer to the transcript, so
+/// the larger of the two shows the work.
+fn live_file(dir: &JobDir, number: u32) -> PathBuf {
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let log = session_file(dir, number, "log");
+    let err = session_file(dir, number, "err");
+    // A first warning on standard error must not win over a transcript that is about to start.
+    if size(&err) > size(&log).max(2048) {
+        err
+    } else {
+        log
+    }
+}
+
 /// The label of a job's state as shown to the user.
 fn shown_status(state: &JobState, running: bool) -> (String, anstyle::Style, &'static str) {
     // A worker that was killed or lost to a restart cannot record its end.
@@ -167,7 +182,7 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
             if let Some(line) = note.lines().next() {
                 say!("      {}", paint(CYAN, ui::clip(&clean(line), width - 6)));
             }
-            let (lines, _) = tail(&session_file(dir, session.number, "log"), LIVE_LINES);
+            let (lines, _) = tail(&live_file(dir, session.number), LIVE_LINES);
             for line in lines {
                 say!(
                     "      {}",
@@ -622,6 +637,8 @@ pub fn watch_status(dir: &JobDir, home: &Home, seconds: u64) -> Result<()> {
 /// Reads what was added to a file, whole lines only.
 struct Follower {
     position: u64,
+    /// The file that it follows, for `watch`.
+    path: PathBuf,
 }
 
 impl Follower {
@@ -661,7 +678,10 @@ pub fn logs(dir: &JobDir, lines: usize, follow: bool) -> Result<()> {
     if !follow {
         return Ok(());
     }
-    let mut follower = Follower { position: length };
+    let mut follower = Follower {
+        position: length,
+        path: path.clone(),
+    };
     loop {
         thread::sleep(FOLLOW_PAUSE);
         for line in follower.read(&path) {
@@ -708,7 +728,11 @@ pub fn watch(
         };
         let several = targets.len() > 1;
         for (number, task) in &targets {
-            let path = session_file(dir, *number, "log");
+            // The file is chosen when the session is first seen, and kept.
+            let path = match followers.get(number) {
+                Some(follower) => follower.path.clone(),
+                None => live_file(dir, *number),
+            };
             if !followers.contains_key(number) {
                 let (last, length) = tail(&path, lines);
                 if length == 0 {
@@ -727,7 +751,13 @@ pub fn watch(
                 for line in last {
                     say!("{}", ui::transcript_line(&clean(&line)));
                 }
-                followers.insert(*number, Follower { position: length });
+                followers.insert(
+                    *number,
+                    Follower {
+                        position: length,
+                        path: path.clone(),
+                    },
+                );
                 continue;
             }
             let follower = followers.get_mut(number).expect("inserted above");

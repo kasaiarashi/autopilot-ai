@@ -152,6 +152,18 @@ fn main() {
             a_cancelled_upstream_is_decided_and_circles_are_refused,
         ),
         (
+            "a_lead_splits_a_goal_over_linked_queues",
+            a_lead_splits_a_goal_over_linked_queues,
+        ),
+        (
+            "two_computers_share_a_team_board_and_ask_each_other",
+            two_computers_share_a_team_board_and_ask_each_other,
+        ),
+        (
+            "perforce_a_linked_queue_is_told_the_changelist",
+            perforce_a_linked_queue_is_told_the_changelist,
+        ),
+        (
             "a_session_reports_only_its_own_task",
             a_session_reports_only_its_own_task,
         ),
@@ -384,6 +396,35 @@ fn fake_agent(arguments: &[String]) -> i32 {
                 "--details",
                 "red, 512 pixels",
             ]);
+        }
+        // The lead of a team: gives out two tasks, the second on the first.
+        "lead" => {
+            assert!(prompt.contains("lead of a team"), "{prompt}");
+            let assign = |title: &str, queue: &str, needs: &[&str]| {
+                let mut arguments = vec![
+                    "team",
+                    "assign",
+                    title,
+                    "--goal",
+                    "G1",
+                    "--queue",
+                    queue,
+                    "--details",
+                    "do it",
+                ];
+                arguments.extend(needs);
+                report(&arguments);
+            };
+            assign("paint it", "art", &[]);
+            assign("use it", "game", &["--depends-on", "B1"]);
+            report(&["task", "done", &task, "--result", "planned"]);
+        }
+        // A later round of the lead: the goal is met once both are done.
+        "lead-look" => {
+            if prompt.contains("B1 [done]") && prompt.contains("B2 [done]") {
+                report(&["team", "goal-done", "G1", "--summary", "both are done"]);
+            }
+            report(&["task", "done", &task, "--result", "looked"]);
         }
         // The task builds on work of another queue, and the prompt says what came of it.
         "linked" => {
@@ -1107,6 +1148,20 @@ impl Rig {
 /// A test that fails must not leave a background worker running.
 impl Drop for Rig {
     fn drop(&mut self) {
+        // A team worker may have been started in the background.
+        let team = self.home.join("teams");
+        if team.is_dir() {
+            let _ = fs::write(team.join("stop"), "stop");
+            // Its lock is free when it has ended.
+            let began = Instant::now();
+            let lock = team.join("work.lock");
+            while lock.is_file()
+                && autopilot::store::try_lock(&lock).is_ok_and(|held| held.is_none())
+                && began.elapsed() < Duration::from_secs(15)
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
         let Ok(jobs) = Home::new(&self.home).list_jobs() else {
             return;
         };
@@ -2465,6 +2520,101 @@ fn a_cancelled_upstream_is_decided_and_circles_are_refused() {
     rig.script(&["fake complete"]);
     assert_eq!(rig.run(&job), JobStatus::Completed);
     assert!(tasks(&job)[0].after.is_empty());
+}
+
+fn a_lead_splits_a_goal_over_linked_queues() {
+    let rig = Rig::new();
+    art_project(&rig);
+    rig.ok(&["link", "add", "game", rig.project.to_str().unwrap()]);
+    rig.ok(&["team", "lead", "make a level", "--no-work"]);
+    rig.script_for("T1", &["fake lead"]);
+    rig.script_for("B1", &["fake done"]);
+    rig.script_for("B2", &["fake linked"]);
+    rig.script(&["fake lead-look", "fake lead-look", "fake lead-look"]);
+    let status = || rig.ok(&["team", "status"]);
+    wait_until("the goal is met", || {
+        rig.ok(&["team", "work", "--once"]);
+        thread::sleep(Duration::from_millis(300));
+        status().contains("G1 [met]")
+    });
+    let text = status();
+    assert_eq!(text.matches(" done ").count(), 2, "{text}");
+    let calls = rig.calls();
+    let at = |id: &str| calls.iter().position(|c| c.contains(id)).unwrap();
+    assert!(at(" B1 ") < at(" B2 "), "{calls:?}");
+}
+
+fn two_computers_share_a_team_board_and_ask_each_other() {
+    let mut lead = Rig::new();
+    let mut ada = Rig::new();
+    lead.environment
+        .push(("AUTOPILOT_DEVELOPER_EMAIL", "lead@example.com".into()));
+    ada.environment
+        .push(("AUTOPILOT_DEVELOPER_EMAIL", "ada@example.com".into()));
+    let remote = lead.home.parent().unwrap().join("team.git");
+    git(
+        lead.home.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    let url = remote.to_str().unwrap();
+    lead.ok(&["team", "init", url]);
+    let queue = |name: &str, rig: &Rig| format!("{name}={}", rig.project.display());
+    lead.ok(&["team", "join", url, "--queue", &queue("game", &lead)]);
+    ada.ok(&["team", "join", url, "--queue", &queue("art", &ada)]);
+    lead.ok(&["team", "work", "--once"]);
+
+    // A session of the lead's project asks for work that only Ada's computer can do.
+    let job = lead.create(serde_json::json!({ "tasks": one_task("C1", "needs a texture") }));
+    lead.script_for("C1", &["fake ask", "fake linked"]);
+    lead.script(&["fake complete"]);
+    lead.ok(&["start", &job.id]);
+    wait_until("the task waits for the board", || {
+        tasks(&job)[0]
+            .after
+            .iter()
+            .any(|link| link.name == "team:B1")
+    });
+
+    ada.script_for("B1", &["fake done"]);
+    ada.ok(&["team", "work", "--once"]);
+    let inbox = Home::new(&ada.home).open_job("art-inbox").unwrap();
+    wait_until("Ada's agent did it", || {
+        tasks(&inbox).iter().any(|t| t.status == Status::Done)
+    });
+    ada.ok(&["team", "work", "--once"]);
+    lead.ok(&["team", "work", "--once"]);
+    wait_until("the asking task is done", || {
+        tasks(&job)[0].status == Status::Done
+    });
+    let text = lead.ok(&["team", "status"]);
+    assert!(
+        text.contains("ada@example.com") && text.contains(" done "),
+        "{text}"
+    );
+    // Only the lead gives goals.
+    assert!(
+        !ada.autopilot(&["team", "lead", "mine", "--no-work"])
+            .status
+            .success()
+    );
+}
+
+fn perforce_a_linked_queue_is_told_the_changelist() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    let first = rig.create(serde_json::json!({ "title": "First", "tasks": one_task("A1", "a") }));
+    let second = rig.create(serde_json::json!({
+        "title": "Second",
+        "tasks": [{ "id": "C1", "title": "c", "depends_on": [format!("{}:A1", first.id)] }]
+    }));
+    rig.script_for("A1", &["fake p4-edit"]);
+    rig.script_for("C1", &["fake p4-nothing"]);
+    rig.script(&["fake complete", "fake complete"]);
+    assert_eq!(rig.run(&second), JobStatus::Completed);
+    let met = tasks(&second)[0].after[0].met.clone().unwrap();
+    assert!(met.changelist.is_some(), "{met:?}");
+    assert_eq!(met.delivery, Delivery::Submit);
 }
 
 fn a_session_reports_only_its_own_task() {

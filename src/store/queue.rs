@@ -19,6 +19,8 @@ pub enum Kind {
     Check,
     /// A session decides what the blocked tasks need, so that the job does not wait for the user.
     Decide,
+    /// The team's lead splits a goal into tasks of the team board.
+    Lead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

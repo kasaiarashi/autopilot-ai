@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration as Wait;
@@ -89,6 +90,51 @@ pub struct Item {
     pub commit: String,
     #[serde(default)]
     pub result: String,
+    /// On a team board: the queue (project) that the task belongs to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub queue: String,
+    /// The goal that the lead added the task for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+}
+
+/// What a developer's computer says about itself on a team board.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Member {
+    /// The queues that this developer's autopilot works on.
+    pub queues: Vec<String>,
+    /// The last sign of life, in UTC.
+    pub seen: String,
+    /// The board tasks that run or wait there now.
+    pub tasks: Vec<String>,
+    /// Set while every agent of the developer is at its usage limit, in UTC.
+    pub limited_until: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalState {
+    #[default]
+    Active,
+    Done,
+    Stopped,
+}
+
+/// A goal that the lead's autopilot splits into tasks by itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Goal {
+    pub id: String,
+    pub text: String,
+    pub acceptance: String,
+    pub created_by: String,
+    pub state: GoalState,
+    /// How often the lead has planned it.
+    pub rounds: u32,
+    /// The tasks that had ended when the lead last planned.
+    pub seen: String,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +148,10 @@ pub struct Board {
     pub lease_minutes: i64,
     #[serde(default)]
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members: BTreeMap<String, Member>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goals: Vec<Goal>,
 }
 
 /// What the lead gives for a new task.
@@ -117,6 +167,9 @@ pub struct NewItem {
     pub priority: bool,
     /// An email, or `any`. Default: `any`.
     pub to: Option<String>,
+    /// The queue, on a team board.
+    pub queue: String,
+    pub goal: String,
 }
 
 pub fn normal(email: &str) -> String {
@@ -131,7 +184,25 @@ impl Board {
             trunk: trunk.to_string(),
             lease_minutes: 120,
             items: Vec::new(),
+            members: BTreeMap::new(),
+            goals: Vec::new(),
         }
+    }
+
+    /// Adds a task that a member's session asked for. Any member may.
+    pub fn request(&mut self, by: &str, new: &NewItem, at: DateTime<Utc>) -> Result<String> {
+        let by = normal(by);
+        if !self.is_lead(&by) && !self.members.contains_key(&by) {
+            bail!("{by} is not a member of this board");
+        }
+        // Checked and built as the lead's tasks are, under the member's name.
+        let mut as_lead = self.clone();
+        as_lead.leads.push(by.clone());
+        let id = as_lead
+            .assign(&by, std::slice::from_ref(new), at)?
+            .remove(0);
+        self.items = as_lead.items;
+        Ok(id)
     }
 
     pub fn is_lead(&self, who: &str) -> bool {
@@ -225,6 +296,8 @@ impl Board {
                 heartbeat: String::new(),
                 commit: String::new(),
                 result: String::new(),
+                queue: task.queue.clone(),
+                goal: task.goal.clone(),
             });
             ids.push(id);
         }
@@ -258,7 +331,8 @@ impl Board {
                 let free =
                     item.state == State::Todo || (item.assignee == ANYONE && self.stale(item, at));
                 free && (item.assignee == ANYONE || item.assignee == who)
-                    && self.is_lead(&item.created_by)
+                    && (self.is_lead(&item.created_by)
+                        || self.members.contains_key(&item.created_by))
                     && item.depends_on.iter().all(done)
             })
             .collect();
@@ -397,11 +471,16 @@ impl Hub {
     pub fn open(home: &Home, repo: &Path, remote: &str, who: &str) -> Result<Self> {
         let url = git::run(repo, &["remote", "get-url", remote])
             .with_context(|| format!("the repository has no remote '{remote}'"))?;
-        Ok(Self {
-            folder: home.root().join("boards").join(digest(&url)),
-            remote: url,
+        Ok(Self::at(home, &url, who))
+    }
+
+    /// The clone of the board of the repository at `url`.
+    pub fn at(home: &Home, url: &str, who: &str) -> Self {
+        Self {
+            folder: home.root().join("boards").join(digest(url)),
+            remote: url.to_string(),
             who: who.to_string(),
-        })
+        }
     }
 
     fn lock(&self) -> Result<store::Lock> {

@@ -132,6 +132,7 @@ pub fn run(home: &Home, command: BoardCommand) -> Result<()> {
                     depends_on,
                     priority,
                     to,
+                    ..Default::default()
                 }],
                 (None, Some(file)) => read_items(&file, to.as_deref())?,
                 _ => bail!("give a title, or `--from <file>`"),
@@ -320,7 +321,7 @@ const STOP_FILE: &str = "board-stop";
 
 /// The job that does this developer's board tasks in this project: a standing job in its own worktree,
 /// started from trunk. It is made once.
-fn ensure_job(home: &Home, repo: &Path, link: &Link) -> Result<JobDir> {
+pub(super) fn ensure_job(home: &Home, repo: &Path, link: &Link) -> Result<JobDir> {
     let existing = home.list_jobs()?.into_iter().find(|(_, job)| {
         job.board.is_some() && store::normalized(job.project()) == store::normalized(repo)
     });

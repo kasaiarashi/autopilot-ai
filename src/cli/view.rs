@@ -671,7 +671,7 @@ pub fn compact(dir: &JobDir, json: bool) -> Result<()> {
 /// Clears the screen and moves to its top. In a pipe nothing is cleared, so that a file gets whole frames.
 /// The code is written past `anstream`, which drops every code but colors where it cannot tell that the
 /// terminal understands it.
-fn clear_screen() {
+pub(super) fn clear_screen() {
     use std::io::IsTerminal;
     let mut out = std::io::stdout();
     if !out.is_terminal() || !enable_terminal_codes() {

@@ -439,7 +439,8 @@ pub fn fulfil(home: &Home, dir: &JobDir, id: &str) -> Result<bool> {
     chain.push(normalized(job.project()));
     let links = all(home)?;
     let mut added = Vec::new();
-    for request in noted {
+    // A request that fails does not lose the ones before it.
+    let ask = |request: Request| -> Result<Link> {
         let details = if request.details.trim().is_empty() {
             asker.clone()
         } else {
@@ -479,7 +480,19 @@ pub fn fulfil(home: &Home, dir: &JobDir, id: &str) -> Result<bool> {
                 }
             }
         };
-        added.push(link);
+        Ok(link)
+    };
+    let mut failed = None;
+    for request in noted {
+        match ask(request) {
+            Ok(link) => added.push(link),
+            Err(error) => failed = Some(error),
+        }
+    }
+    if added.is_empty()
+        && let Some(error) = failed
+    {
+        return Err(error);
     }
     dir.queue().update(id, |t| {
         t.status = Status::Open;
@@ -494,7 +507,7 @@ pub fn fulfil(home: &Home, dir: &JobDir, id: &str) -> Result<bool> {
 
 /// The job of a queue that takes a request: a running one, else one that waits for tasks, else a new one
 /// for requests.
-fn target_job(home: &Home, name: &str, folder: &Path, own: &str) -> Result<JobDir> {
+pub(crate) fn target_job(home: &Home, name: &str, folder: &Path, own: &str) -> Result<JobDir> {
     let jobs: Vec<(JobDir, store::Job)> = jobs_of(home, folder)?
         .into_iter()
         .filter(|(dir, _)| dir.id != own)

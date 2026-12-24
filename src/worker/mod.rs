@@ -14,11 +14,13 @@ pub mod transcript;
 
 use crate::agents;
 use crate::cleanup;
+use crate::links;
 use crate::notify::Level;
 use crate::store::ReviewGate;
 use crate::store::{
     self, AgentLimit, CLAUDE, CLAUDE_API, Config, Home, Job, JobDir, JobState, JobStatus, Kind,
-    NewTask, OnLimit, Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting, ready,
+    Link, NewTask, OnLimit, Project, Role, RunningSession, SharedLimits, Status, Task, is_waiting,
+    ready,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
@@ -104,12 +106,15 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     let Some(_job_lock) = lock(&dir.worker_lock())? else {
         bail!("a worker already runs job {}", job.id);
     };
-    let Some(_directory_lock) = lock(&home.directory_lock(&job.workdir))? else {
+    // A linked queue takes turns in its folder with the queues it works with, so another worker there
+    // is not in its way.
+    let folder = lock(&home.directory_lock(&job.workdir))?;
+    if folder.is_none() && !links::is_linked(home, dir)? {
         bail!(
             "another worker already runs in {} (see `autopilot status --all`)",
             job.workdir.display()
         );
-    };
+    }
     remove_if_present(&dir.handoff_file())?;
     check_patterns(&job, &config)?;
     // The same for a worker that the user runs from inside a worktree. A missing project folder is
@@ -159,6 +164,8 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         receiver,
         waiting_note: false,
         last_heartbeat: Instant::now(),
+        folder,
+        woken: HashSet::new(),
     };
     match cleanup::sweep(home, false) {
         Ok(lines) => {
@@ -244,6 +251,10 @@ struct Worker {
     receiver: Receiver<Outcome>,
     waiting_note: bool,
     last_heartbeat: Instant,
+    /// The lock of the working directory. A linked queue lets go of it while it has nothing to do there.
+    folder: Option<store::Lock>,
+    /// The jobs of other queues that this worker started, so that it starts each only once.
+    woken: HashSet<String>,
 }
 
 /// How often a blocked task goes to another model before it is left to the user.
@@ -365,7 +376,11 @@ impl Worker {
         if self.state.running.iter().any(|r| r.task.is_empty()) {
             return Ok(None);
         }
+        let link_waits = links::refresh(&shared.home, &shared.dir)?;
         self.add_checks()?;
+        if self.state.running.is_empty() && !self.take_turn()? {
+            return Ok(None);
+        }
         // Merging changes the main lane's folder, so no session may work there.
         if !busy.iter().any(String::is_empty)
             && lanes::integrate(&shared, &mut self.state, &busy)? > 0
@@ -470,6 +485,13 @@ impl Worker {
             }
             return Ok(None);
         }
+        if !link_waits.is_empty() {
+            // Blocked tasks are decided meanwhile.
+            if self.add_decision()? {
+                return Ok(None);
+            }
+            return self.wait_for_links(&link_waits).map(|()| None);
+        }
         // A standing job never ends because there is nothing to do: it waits for the next task. The queue
         // is read again at every round, so a task that is added or ordered wakes it.
         if let Some(standing) = &shared.job.standing {
@@ -495,6 +517,93 @@ impl Worker {
             Choice::Limited(until) => self.wait_for_limit(until)?,
         }
         Ok(None)
+    }
+
+    /// Holds the working directory when there is something to do in it. A linked queue with nothing to
+    /// do there lets go, so that the queue it waits for can work. `false`: another queue has the folder.
+    fn take_turn(&mut self) -> Result<bool> {
+        let shared = self.shared.clone();
+        let tasks = shared.dir.queue().tasks()?;
+        let standing = shared.job.standing.as_ref();
+        let review_due = !tasks.iter().any(is_waiting)
+            && standing.is_none_or(|standing| standing.review && self.unreviewed);
+        let busy = !ready(&tasks, |lane| self.state.lanes.contains_key(lane)).is_empty()
+            || tasks
+                .iter()
+                .any(|t| matches!(t.status, Status::Delivering | Status::Active))
+            || review_due;
+        if !busy {
+            if self.folder.is_some() && links::is_linked(&shared.home, &shared.dir)? {
+                self.folder = None;
+            }
+            return Ok(true);
+        }
+        if self.folder.is_none() {
+            self.folder = store::try_lock(&shared.home.directory_lock(&shared.job.workdir))?;
+        }
+        if self.folder.is_some() {
+            return Ok(true);
+        }
+        self.no_progress = 0;
+        self.state.no_progress = 0;
+        let current = "waiting for the folder: another queue works in it";
+        if self.state.status != JobStatus::Waiting || self.state.current != current {
+            shared.log(current);
+            self.set_status(JobStatus::Waiting, current)?;
+        }
+        Ok(false)
+    }
+
+    /// Nothing can start until another queue has done its part. Its worker is started when it does not
+    /// run, unless the user paused or stopped it.
+    fn wait_for_links(&mut self, waits: &[Link]) -> Result<()> {
+        let shared = self.shared.clone();
+        for link in waits.iter().filter(|link| !link.job.is_empty()) {
+            if self.woken.contains(&link.job) {
+                continue;
+            }
+            let Ok(other) = shared.home.open_job(&link.job) else {
+                continue;
+            };
+            let status = other.load_state()?.status;
+            let to_do = other.queue().tasks()?.iter().any(|t| {
+                t.id.eq_ignore_ascii_case(&link.task)
+                    && matches!(t.status, Status::Open | Status::Active)
+            });
+            if other.is_running()
+                || !to_do
+                || !matches!(
+                    status,
+                    JobStatus::Created
+                        | JobStatus::Running
+                        | JobStatus::Waiting
+                        | JobStatus::Completed
+                )
+            {
+                continue;
+            }
+            self.woken.insert(link.job.clone());
+            let job = other.load_job()?;
+            shared.log(&format!(
+                "starting the worker of job {}: {} is waited for",
+                job.id, link.name
+            ));
+            let program = std::env::current_exe()?;
+            if let Err(error) = detach::start(&program, &["run", &job.id], job.project()) {
+                shared.log(&format!("job {} did not start: {error:#}", job.id));
+            }
+        }
+        let mut names: Vec<&str> = waits.iter().map(|link| link.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let current = format!("waiting for {}", names.join(", "));
+        self.no_progress = 0;
+        self.state.no_progress = 0;
+        if self.state.status != JobStatus::Waiting || self.state.current != current {
+            shared.log(&current);
+            self.set_status(JobStatus::Waiting, &current)?;
+        }
+        Ok(())
     }
 
     /// Puts the orchestrator's check right behind each task that it has still to look at.

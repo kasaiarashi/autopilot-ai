@@ -10,6 +10,7 @@ use super::transcript::Transcript;
 use crate::agents::{Agent, Placeholders};
 use crate::board;
 use crate::git;
+use crate::links;
 use crate::notify::{Channel, Level, Note, Notifier};
 use crate::notify_command;
 use crate::perforce::submit::At;
@@ -992,10 +993,15 @@ fn agent_session(
             pictures: shared.picture_dir().as_deref(),
             minutes: shared.minutes(spec.phase),
             orchestrator: leads,
+            ask: &links::open_to_requests(&shared.home, shared.job.project()),
         }),
     )?;
     if spec.phase == Phase::Review {
         remove_if_present(&shared.dir.completion_file())?;
+    }
+    // A request of an earlier session that the worker never saw does not count now.
+    if let Some(task) = task {
+        links::drop_requests(&shared.dir, &task.id);
     }
     let label = match task {
         Some(task) => format!("{} {}", task.id, task.title),
@@ -1154,6 +1160,27 @@ fn agent_session(
             None => outcome.fatal = Some(why),
         }
         return Ok(());
+    }
+
+    // The session asked another queue for work: the task waits for it, whatever else it said.
+    if let Some(task) = task {
+        match links::fulfil(&shared.home, &shared.dir, &task.id) {
+            Ok(false) => {}
+            Ok(true) => {
+                shared.log(&format!("task {} waits for work of another queue", task.id));
+                outcome.reported = true;
+                outcome.deferred = true;
+                return Ok(());
+            }
+            Err(error) => {
+                outcome.reported = true;
+                let why = format!("The request to another queue failed: {error:#}");
+                if shared.count_failure(&task.id, &why)? {
+                    outcome.blocked = 1;
+                }
+                return Ok(());
+            }
+        }
     }
 
     if let Some(task) = task {

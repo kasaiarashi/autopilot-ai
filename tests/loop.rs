@@ -136,6 +136,22 @@ fn main() {
             output_is_recorded_and_can_be_watched,
         ),
         (
+            "a_task_waits_for_a_task_of_another_project",
+            a_task_waits_for_a_task_of_another_project,
+        ),
+        (
+            "a_session_asks_another_queue_for_work",
+            a_session_asks_another_queue_for_work,
+        ),
+        (
+            "two_queues_of_one_folder_take_turns",
+            two_queues_of_one_folder_take_turns,
+        ),
+        (
+            "a_cancelled_upstream_is_decided_and_circles_are_refused",
+            a_cancelled_upstream_is_decided_and_circles_are_refused,
+        ),
+        (
             "a_session_reports_only_its_own_task",
             a_session_reports_only_its_own_task,
         ),
@@ -356,6 +372,28 @@ fn fake_agent(arguments: &[String]) -> i32 {
             report(&["task", "done", &task, "--result", "fixed"]);
         }
         "block" => report(&["task", "block", &task, "--reason", "need a key"]),
+        // Asks another queue for work, and leaves its own task for later.
+        "ask" => {
+            assert!(prompt.contains("link request <queue>") && prompt.contains("art"));
+            report(&[
+                "link",
+                "request",
+                "art",
+                "--title",
+                "a texture",
+                "--details",
+                "red, 512 pixels",
+            ]);
+        }
+        // The task builds on work of another queue, and the prompt says what came of it.
+        "linked" => {
+            assert!(
+                prompt.contains("Work of other queues that this task builds on")
+                    && prompt.contains("did it"),
+                "{prompt}"
+            );
+            report(&["task", "done", &task, "--result", "used it"]);
+        }
         // Decides the blocked tasks in place of the user.
         "decide" => {
             assert!(prompt.contains("decide the blocked tasks"));
@@ -2300,6 +2338,133 @@ fn output_is_recorded_and_can_be_watched() {
     assert!(watched.contains("works on 'T1'"), "{watched}");
     assert!(rig.ok(&["watch", &job.id]).contains("works on ''"));
     assert!(rig.ok(&["job", "list"]).contains("2/2") || rig.ok(&["job", "list"]).contains("1/1"));
+}
+
+/// A second project of the same user, named as the queue `art`.
+fn art_project(rig: &Rig) -> PathBuf {
+    let art = rig.home.parent().unwrap().join("art project");
+    fs::create_dir_all(&art).unwrap();
+    rig.ok(&["link", "add", "art", art.to_str().unwrap()]);
+    art
+}
+
+fn one_task(id: &str, title: &str) -> serde_json::Value {
+    serde_json::json!([{ "id": id, "title": title }])
+}
+
+fn a_task_waits_for_a_task_of_another_project() {
+    let rig = Rig::new();
+    let art = art_project(&rig);
+    let upstream = rig.create(serde_json::json!({
+        "title": "Art", "workdir": art, "tasks": one_task("A1", "paint")
+    }));
+    let job = rig.create(serde_json::json!({
+        "title": "Game",
+        "tasks": [{ "id": "C1", "title": "use it", "depends_on": ["art:A1"] }]
+    }));
+    assert_eq!(tasks(&job)[0].after[0].job, upstream.id);
+    rig.script_for("A1", &["fake done"]);
+    rig.script_for("C1", &["fake linked"]);
+    rig.script(&["fake complete", "fake complete"]);
+    // Only the waiting job is started: it starts the one it waits for.
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert_eq!(upstream.load_state().unwrap().status, JobStatus::Completed);
+    let calls = rig.calls();
+    let at = |id: &str| calls.iter().position(|c| c.contains(id)).unwrap();
+    assert!(at(" A1 ") < at(" C1 "), "{calls:?}");
+    let met = tasks(&job)[0].after[0].met.clone().unwrap();
+    assert_eq!(met.title, "paint");
+}
+
+fn a_session_asks_another_queue_for_work() {
+    let rig = Rig::new();
+    art_project(&rig);
+    let job = rig.create(serde_json::json!({ "tasks": one_task("C1", "needs a texture") }));
+    rig.script_for("C1", &["fake ask", "fake linked"]);
+    // The queue had no job: one for requests is made, and its first task is T1.
+    rig.script_for("T1", &["fake done"]);
+    rig.script(&["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let task = &tasks(&job)[0];
+    assert_eq!((task.requests, task.attempts), (1, 0), "{task:?}");
+    let inbox = Home::new(&rig.home).open_job("art-inbox").unwrap();
+    let asked = &tasks(&inbox)[0];
+    assert_eq!(asked.title, "a texture");
+    assert!(
+        asked.details.contains("red, 512 pixels"),
+        "{}",
+        asked.details
+    );
+    assert_eq!(asked.status, Status::Done);
+}
+
+fn two_queues_of_one_folder_take_turns() {
+    let rig = Rig::new();
+    let first = rig.create(serde_json::json!({ "title": "First", "tasks": one_task("A1", "a") }));
+    let second = rig.create(serde_json::json!({
+        "title": "Second",
+        "tasks": [{ "id": "B1", "title": "b", "depends_on": [format!("{}:A1", first.id)] }]
+    }));
+    rig.script_for("A1", &["fake done"]);
+    rig.script_for("B1", &["fake linked"]);
+    rig.script(&["fake complete", "fake complete"]);
+    assert_eq!(rig.run(&second), JobStatus::Completed);
+    wait_until("the first queue completes", || {
+        first.load_state().unwrap().status == JobStatus::Completed
+    });
+}
+
+fn a_cancelled_upstream_is_decided_and_circles_are_refused() {
+    let rig = Rig::new();
+    let art = art_project(&rig);
+    let upstream = rig.create(serde_json::json!({
+        "title": "Art", "workdir": art, "tasks": one_task("A1", "paint")
+    }));
+    let job = rig.create(serde_json::json!({
+        "title": "Game",
+        "tasks": [{ "id": "C1", "title": "use it", "depends_on": ["art:A1"] }]
+    }));
+    // Each cannot wait for the other.
+    let circle = rig.autopilot(&[
+        "task",
+        "set",
+        "A1",
+        "--after",
+        &format!("{}:C1", job.id),
+        "--job",
+        &upstream.id,
+    ]);
+    assert!(!circle.status.success());
+    assert!(
+        String::from_utf8_lossy(&circle.stderr).contains("wait for itself"),
+        "{circle:?}"
+    );
+    // A session cannot report on another job, although the task has the same id as its own.
+    let foreign = rig
+        .command(&[
+            "task",
+            "done",
+            "A1",
+            "--result",
+            "no",
+            "--job",
+            &upstream.id,
+        ])
+        .env("AUTOPILOT_SESSION", "1")
+        .env("AUTOPILOT_TASK", "A1")
+        .env("AUTOPILOT_JOB", &job.id)
+        .output()
+        .unwrap();
+    assert!(!foreign.status.success(), "{foreign:?}");
+    assert_eq!(tasks(&upstream)[0].status, Status::Open);
+
+    rig.ok(&["task", "cancel", "A1", "--job", &upstream.id]);
+    fs::write(rig.home.join("blocked-id"), "C1").unwrap();
+    rig.script_for("T1", &["fake decide"]);
+    rig.script_for("C1", &["fake done"]);
+    rig.script(&["fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    assert!(tasks(&job)[0].after.is_empty());
 }
 
 fn a_session_reports_only_its_own_task() {

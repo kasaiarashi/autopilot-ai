@@ -11,6 +11,7 @@ const REVIEW: &str = include_str!("../../templates/review.md");
 const CHECK: &str = include_str!("../../templates/check.md");
 const DECIDE: &str = include_str!("../../templates/decide.md");
 const ORCHESTRATE: &str = include_str!("../../templates/orchestrate.md");
+const LINK: &str = include_str!("../../templates/link.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
 const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
 /// How many tasks of each kind a session sees. A prompt must not grow with a long queue.
@@ -43,6 +44,8 @@ pub struct Session<'a> {
     pub minutes: u64,
     /// This session is the orchestrator's.
     pub orchestrator: bool,
+    /// The queues that a session may ask for work.
+    pub ask: &'a [String],
 }
 
 /// The rules of one session, with the files they name read.
@@ -171,6 +174,24 @@ pub fn build(session: &Session) -> String {
                 text,
                 "\n### Verification\nAfter your session the worker runs this command in the working directory with {shell}. It must exit with 0, or the task opens again:\n\n    {verify}\n"
             );
+        }
+        let built_on: Vec<String> = task
+            .after
+            .iter()
+            .filter_map(|link| {
+                let met = link.met.as_ref()?;
+                Some(crate::links::describe(link, met))
+            })
+            .collect();
+        if !built_on.is_empty() {
+            let _ = write!(
+                text,
+                "\n### Work of other queues that this task builds on\n{}\n",
+                built_on.join("\n")
+            );
+        }
+        if matches!(task.kind, Kind::Work | Kind::Plan) && !session.ask.is_empty() {
+            text.push_str(&fill(LINK).replace("{{queues}}", &session.ask.join(", ")));
         }
         if !task.handoff.is_empty() {
             let _ = write!(text, "\n### Handover\n{}\n", task.handoff);

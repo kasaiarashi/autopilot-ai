@@ -453,6 +453,15 @@ impl Layout {
         if task.status == Status::Open && !task.depends_on.is_empty() {
             extra.push(format!("after {}", task.depends_on.join(",")));
         }
+        let linked: Vec<&str> = task
+            .after
+            .iter()
+            .filter(|link| link.met.is_none())
+            .map(|link| link.name.as_str())
+            .collect();
+        if !linked.is_empty() && matches!(task.status, Status::Open | Status::Active) {
+            extra.push(format!("waits for {}", linked.join(",")));
+        }
         // A title that starts with the id does not say it twice.
         let title = task
             .title

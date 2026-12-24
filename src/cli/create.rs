@@ -2,6 +2,7 @@
 
 use crate::agents;
 use crate::git;
+use crate::links;
 use crate::perforce;
 use crate::say;
 use crate::store::{
@@ -185,6 +186,14 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     }
 
     let mut tasks = plan.tasks;
+    // `depends_on` may name a task of another queue too.
+    for task in &mut tasks {
+        let (linked, local): (Vec<String>, Vec<String>) = std::mem::take(&mut task.depends_on)
+            .into_iter()
+            .partition(|id| links::is_reference(id));
+        task.depends_on = local;
+        task.after.extend(linked);
+    }
     // A standing job may start with nothing to do.
     if tasks.is_empty() && plan.standing.is_none() {
         tasks.push(NewTask {
@@ -299,6 +308,13 @@ pub fn create(home: &Home, args: CreateArgs) -> Result<JobDir> {
     let result = (|| -> Result<()> {
         for name in worker::agents_of(&job, &[], &config) {
             agents::find(&config, &name)?;
+        }
+        for task in &mut tasks {
+            task.links = task
+                .after
+                .iter()
+                .map(|reference| links::resolve(home, &dir.id, reference))
+                .collect::<Result<_>>()?;
         }
         dir.queue().add_all(tasks)?;
         if use_worktree {

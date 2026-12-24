@@ -12,7 +12,7 @@ mod queue;
 pub use config::{
     BOT_VARIABLES, Bot, BotChoice, BotKind, BotsConfig, CLAUDE, CLAUDE_API, ClaudeApi,
     CleanupConfig, Config, DECIDER_VALUE, NO_BOT, NotifyConfig, ORCHESTRATOR_VARIABLE, Permissions,
-    SessionConfig, SetupRecord, Storage, WorkerTiming,
+    SessionConfig, SetupRecord, Storage, TeamConfig, WorkerTiming,
 };
 pub use job::{
     Delivery, Hooks, Job, JobState, JobStatus, LaneState, Limits, NO_ORCHESTRATOR, OnLimit,

@@ -7,6 +7,7 @@ mod create;
 mod import;
 mod link;
 mod session;
+mod team;
 pub mod update;
 mod view;
 
@@ -198,6 +199,9 @@ enum Command {
     /// Linked queues: tasks of one project that wait for another, or ask it for work
     #[command(subcommand)]
     Link(link::LinkCommand),
+    /// A team across projects and computers: its board, and a lead that splits goals among it
+    #[command(subcommand)]
+    Team(team::TeamCommand),
     /// Chat bots for notes: set them up once, and share them or give a project its own
     #[command(subcommand)]
     Bot(bot::BotCommand),
@@ -891,6 +895,7 @@ pub fn run() -> Result<()> {
         Command::Bot(command) => bot::run(&home, command),
         Command::Board(command) => board::run(&home, command),
         Command::Link(command) => link::run(&home, command),
+        Command::Team(command) => team::run(&home, command),
     }
 }
 
@@ -2490,6 +2495,22 @@ fn doctor(home: &Home) -> Result<()> {
     let config = current_config(home)?;
     let user_home = store::user_home()?;
     let limits = SharedLimits::new(home).active()?;
+    let queues = links::all(home)?;
+    if !queues.is_empty() {
+        say!("\n{}", paint(HEADING, "LINKED QUEUES"));
+        for (name, queue) in queues {
+            let state = if queue.path.is_dir() {
+                String::new()
+            } else {
+                paint(DIM, "  the folder is not there: `autopilot link remove`")
+            };
+            say!(
+                "  {} {}{state}",
+                ui::column(&name, 10),
+                queue.path.display()
+            );
+        }
+    }
     say!("\n{}", paint(HEADING, "AGENTS"));
     for agent in agents::all(&config)?.into_values() {
         let note = if agent.tested {

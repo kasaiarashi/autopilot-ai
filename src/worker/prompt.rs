@@ -11,6 +11,7 @@ const REVIEW: &str = include_str!("../../templates/review.md");
 const CHECK: &str = include_str!("../../templates/check.md");
 const DECIDE: &str = include_str!("../../templates/decide.md");
 const ORCHESTRATE: &str = include_str!("../../templates/orchestrate.md");
+const LEAD: &str = include_str!("../../templates/lead.md");
 const LINK: &str = include_str!("../../templates/link.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
 const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
@@ -63,6 +64,7 @@ pub fn build(session: &Session) -> String {
         Some(task) if task.kind == Kind::Plan => PLAN,
         Some(task) if task.kind == Kind::Check => CHECK,
         Some(task) if task.kind == Kind::Decide => DECIDE,
+        Some(task) if task.kind == Kind::Lead => LEAD,
         Some(_) => WORK,
     };
     // Fixed values are replaced in the templates only; text of the user or an agent is added afterwards.
@@ -212,7 +214,7 @@ pub fn build(session: &Session) -> String {
         (_, None) => text.push_str(
             "\n## Perforce\nThis project is in Perforce. In this review, do not edit, open or submit anything. A task that is missing or wrong gets a new task.\n",
         ),
-        (_, Some(task)) if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide) => text.push_str(
+        (_, Some(task)) if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide | Kind::Lead) => text.push_str(
             "\n## Perforce\nThis project is in Perforce. This session changes no files, so make no changelist, and report with `--no-changes`.\n",
         ),
         (_, Some(_)) => {

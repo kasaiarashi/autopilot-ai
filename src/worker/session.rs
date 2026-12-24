@@ -570,7 +570,12 @@ impl Shared {
 
     /// Why this computer may not deliver the task: the team board gave it to someone else meanwhile.
     /// A board that cannot be read says nothing.
-    pub(super) fn taken_back(&self, task: &Task) -> Result<Option<String>> {
+    fn taken_back(&self, task: &Task) -> Result<Option<String>> {
+        let gone = "The board no longer gives this task to you: it is not delivered.";
+        if !task.team.is_empty() {
+            let holds = crate::team::still_holds(&self.home, &task.team);
+            return Ok((!holds).then(|| gone.to_string()));
+        }
         let Some(link) = &self.job.board else {
             return Ok(None);
         };
@@ -582,23 +587,12 @@ impl Shared {
         Ok(read
             .ok()
             .filter(|read| !board::still_holds(read, &task.id, &link.who))
-            .map(|_| {
-                "The board no longer gives this task to you: it is not delivered.".to_string()
-            }))
+            .map(|_| gone.to_string()))
     }
 
     /// What follows a task that passed its checks: the commit in a job worktree, then the hook.
     /// Returns false when the commit failed, which counts as a failed attempt.
     fn accept(&self, task: &Task, place: &Place) -> Result<bool> {
-        if let Some(why) = self.taken_back(task)? {
-            self.dir.queue().update(&task.id, |t| {
-                t.status = Status::Blocked;
-                t.result = why.clone();
-                Ok(())
-            })?;
-            self.log(&format!("task {}: {why}", task.id));
-            return Ok(false);
-        }
         if self.job.worktree.is_some() {
             let committed = {
                 let _guard = self.git.lock();
@@ -1441,6 +1435,15 @@ fn verify_done(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Resul
             }
             return Ok(());
         }
+    }
+    if let Some(why) = shared.taken_back(task)? {
+        shared.log(&format!("task {}: {why}", task.id));
+        outcome.blocked = 1;
+        return shared.dir.queue().update(&task.id, |t| {
+            t.status = Status::Blocked;
+            t.result = why.clone();
+            Ok(())
+        });
     }
     if let Some(prepared) = perforce_task
         && !check_report(shared, task, place, prepared, outcome)?

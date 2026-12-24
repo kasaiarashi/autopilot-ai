@@ -52,6 +52,8 @@ pub struct Config {
     /// The chat bots, and which one each project uses. Only your own settings may set them.
     #[serde(skip_serializing_if = "BotsConfig::is_empty")]
     pub bots: BotsConfig,
+    /// The team board.
+    pub team: TeamConfig,
     /// The safeguards. A project's own are used only after `autopilot trust`.
     pub policy: Policy,
     pub cleanup: CleanupConfig,
@@ -67,6 +69,14 @@ pub struct Config {
     /// Changes to built-in agents, and user-defined agents.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentOverride>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeamConfig {
+    /// Hours between the lead's summaries for the team. Unset: 4. 0: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest_hours: Option<u64>,
 }
 
 /// Set in the sessions of the orchestrator.

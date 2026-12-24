@@ -78,6 +78,9 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(60);
 
 const TEMP_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
+/// How often an idle worker looks whether another queue waits for it.
+const LINK_LOOK_EVERY: Duration = Duration::from_secs(2);
+
 /// How much of a hook's output goes into the note. Its end says what went wrong.
 const HOOK_NOTE_CHARS: usize = 500;
 
@@ -166,6 +169,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         last_heartbeat: Instant::now(),
         folder,
         woken: HashSet::new(),
+        links_looked: None,
     };
     match cleanup::sweep(home, false) {
         Ok(lines) => {
@@ -255,6 +259,8 @@ struct Worker {
     folder: Option<store::Lock>,
     /// The jobs of other queues that this worker started, so that it starts each only once.
     woken: HashSet<String>,
+    /// When the worker last looked whether another queue works with this one.
+    links_looked: Option<Instant>,
 }
 
 /// How often a blocked task goes to another model before it is left to the user.
@@ -432,7 +438,10 @@ impl Worker {
                 continue;
             }
             // A check changes no files, like planning.
-            let phase = if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide) {
+            let phase = if matches!(
+                task.kind,
+                Kind::Plan | Kind::Check | Kind::Decide | Kind::Lead
+            ) {
                 Phase::Plan
             } else {
                 Phase::Work
@@ -533,8 +542,15 @@ impl Worker {
                 .any(|t| matches!(t.status, Status::Delivering | Status::Active))
             || review_due;
         if !busy {
-            if self.folder.is_some() && links::is_linked(&shared.home, &shared.dir)? {
-                self.folder = None;
+            // Looking reads every queue of the computer, so not at every round.
+            let due = self
+                .links_looked
+                .is_none_or(|at| at.elapsed() >= LINK_LOOK_EVERY);
+            if self.folder.is_some() && due {
+                self.links_looked = Some(Instant::now());
+                if links::is_linked(&shared.home, &shared.dir)? {
+                    self.folder = None;
+                }
             }
             return Ok(true);
         }
@@ -591,6 +607,12 @@ impl Worker {
             let program = std::env::current_exe()?;
             if let Err(error) = detach::start(&program, &["run", &job.id], job.project()) {
                 shared.log(&format!("job {} did not start: {error:#}", job.id));
+            }
+        }
+        if waits.iter().any(|link| link.job.is_empty()) && !self.woken.contains(links::TEAM) {
+            self.woken.insert(links::TEAM.to_string());
+            if let Err(error) = crate::team::keep_working(&shared.home) {
+                shared.log(&format!("the team worker did not start: {error:#}"));
             }
         }
         let mut names: Vec<&str> = waits.iter().map(|link| link.name.as_str()).collect();
@@ -1179,7 +1201,12 @@ impl Worker {
         };
         let phase = match &task {
             None => Phase::Review,
-            Some(task) if matches!(task.kind, Kind::Plan | Kind::Check | Kind::Decide) => {
+            Some(task)
+                if matches!(
+                    task.kind,
+                    Kind::Plan | Kind::Check | Kind::Decide | Kind::Lead
+                ) =>
+            {
                 Phase::Plan
             }
             Some(_) => Phase::Work,

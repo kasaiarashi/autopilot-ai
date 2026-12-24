@@ -430,7 +430,7 @@ pub fn fulfil(home: &Home, dir: &JobDir, id: &str) -> Result<bool> {
     let job = dir.load_job()?;
     let task = dir.queue().get(id)?;
     let asker = format!(
-        "Asked for by task {} \"{}\" of {}.",
+        "Asked for by task {} \"{}\" of {}. Work in your own project only, and change nothing in theirs: your report tells them what you made and where.",
         task.id,
         task.title,
         job.project().display()

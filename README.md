@@ -173,7 +173,7 @@ How a task travels:
 
 1. **Assign.** The lead's agent can run `autopilot board assign` itself, as it would `task add`. `--to` is an email, or `any`. `--depends-on` waits for board tasks to be done; `--priority` goes first.
 2. **Claim.** A developer's `board work` finds tasks that are theirs (or `any`) and ready, and claims one by pushing the board. Their email comes from `AUTOPILOT_DEVELOPER_EMAIL`, else `git config user.email`.
-3. **Work.** The task goes into a standing job called `board` that works in its own git worktree, which starts each task from the newest trunk. It is an ordinary job: `autopilot status`, `watch`, `pause`, notes in Teams, limits and fallback agents all work.
+3. **Work.** The task goes into a standing job called `board` (with a suffix when another project of this computer has that one) that works in its own git worktree, which starts each task from the newest trunk. It is an ordinary job: `autopilot status`, `watch`, `pause`, notes in Teams, limits and fallback agents all work.
 4. **Deliver.** After the task's `verify` passes, the worker commits, rebases onto trunk, runs `verify` again if trunk moved, and pushes to trunk. If someone pushed first, it starts again. If the same files changed on trunk, the open merge goes back to the agent as a failed attempt to resolve.
 5. **Report.** `board work` marks the task done on the board, with the commit. A blocked task shows as blocked, with the reason.
 
@@ -183,6 +183,46 @@ The lead can `board release B3 [--to email]` (take a task back from whoever hold
 - **The lead check is a safeguard, not security.** Git cannot say who changed which line of `board.json`. Autopilots ignore tasks that were not assigned by a lead, but someone who can push the board branch can change it. Restrict that branch in your Git host if that matters.
 - **No network:** agents go on with what they have. Their delivery to trunk and their reports are tried again.
 - The board job needs a git remote (`--remote` if it is not `origin`) and runs agents with every permission, like any autopilot job.
+
+## Linked queues
+
+Two projects (or two jobs of one project) can depend on each other. Name the other project once, then a task waits for one of its tasks, and a session can ask it for work.
+
+```sh
+autopilot link add art W:/Art                  # also `link list`, `link remove art`
+autopilot task add --title "Use the new tree model" --after art:T3
+```
+
+- **References:** `art:T3` (the running job of that project, else the one with work, else the newest), `art:<job>:T3`, or `<job>:T3` for another job of the same project. They work in `--after`, `task set --after`, and a plan's `depends_on`.
+- **Waiting:** other tasks of the queue go on. A task counts as done for the other side only when it is delivered and the orchestrator's check and fixes of it are done too. Circles are refused.
+- **The other worker** is started when it does not run, unless you paused or stopped it.
+- **Results:** the waiting task is told what the other one reported, its changelist or commit, and where its project is. autopilot syncs nothing for it: in Perforce it reads files of another workspace with `p4 print`.
+- **A cancelled task** (or a removed job) blocks what waits for it, and the usual decide step rewrites or cancels that task.
+- **Requests:** a session runs `autopilot link request art --title "..." --details "..."`. The task goes to the running job of `art`, else to a standing one, else to a new `art-inbox` job. The asking task runs again when it is done. At most 3 per task, and never back to a project that asked for it. `link add --no-requests` allows waiting only.
+- **One folder, two queues:** linked queues take turns in a shared folder, and let go of it while they only wait.
+
+A request gives the other project's agents work that they do with every permission, under that project's settings (in Perforce by default they **submit**). A job that is run by a version before 0.8.0 takes no links until you `pause` and `resume` it.
+
+## Team across projects and computers
+
+The [team board](#team-board-one-lead-many-autopilots) needs one git repository. This one keeps the board in a repository of its own, so it serves several projects, Perforce ones too.
+
+```sh
+autopilot team init <git-url>                  # once, by the lead: an empty repository of the team
+autopilot team join <git-url> --queue cherry=W:/Cherry --queue art=W:/Art
+autopilot team work --background               # every member; `team stop` ends it
+autopilot team lead "Ship the forest level" --acceptance "It loads and passes the tests"
+autopilot team status --watch
+```
+
+- **The lead is automatic.** `team lead` gives a goal to a session of your orchestrator (else your agent). It writes the tasks, chooses queue and person, orders them, and plans again when tasks end, until it declares the goal met. **Nothing asks you first.** It stops at 50 tasks or 10 rounds; `team lead --stop` ends it sooner. `team assign`, `release` and `cancel` do the same by hand.
+- **Without a repository**, `team lead` uses your linked queues on this computer: one lead over Cherry and Art.
+- **Work** goes into the queue's running or standing job (such as a long-running queue), and is delivered as that job delivers. A git project with a remote works in a worktree and pushes to the branch it was on when you joined.
+- **A quiet or limited member** (no sign of life for 2 hours, or every agent at its limit) loses the task to another member of that queue, also if it was given by name.
+- **Collisions** are left to Perforce and git: the board claims tasks, not files.
+- **Digest:** the lead's computer posts a summary to your notes channel every 4 hours when something changed (`[team] digest_hours`, 0 for none).
+
+Whoever can push to the board's repository can make members' agents run tasks and `verify` commands with every permission. Keep it private and limited to the team.
 
 ## Usage limits
 
@@ -351,6 +391,8 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot orchestrator <agent[/model]\|off\|default> [jobs]` | Who leads these jobs. See [Orchestrator](#orchestrator). |
 | `autopilot clean [--dry-run] [--finished]` | Delete old logs, left-over worktrees and old jobs. |
 | `autopilot board init` / `assign` / `list` / `work` | The team board. See [Team board](#team-board-one-lead-many-autopilots). |
+| `autopilot link add` / `list` / `remove` / `request` | [Linked queues](#linked-queues). |
+| `autopilot team init` / `join` / `work` / `lead` / `status` | A [team across projects and computers](#team-across-projects-and-computers). |
 | `autopilot job list` / `remove <id>` | All jobs; delete one. |
 | `autopilot start [job]` / `run [job]` | Start in the background, or run in this terminal. |
 

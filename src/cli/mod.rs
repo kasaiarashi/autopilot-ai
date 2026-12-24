@@ -5,6 +5,7 @@ mod board;
 mod bot;
 mod create;
 mod import;
+mod link;
 mod session;
 pub mod update;
 mod view;
@@ -12,6 +13,7 @@ mod view;
 use crate::agents;
 use crate::cleanup;
 use crate::integrate::{self, Outcome};
+use crate::links;
 use crate::notify::{Level, Note, Notifier};
 use crate::perforce::check;
 use crate::perforce::hook::{self, Reply};
@@ -193,6 +195,9 @@ enum Command {
     /// The team board: a lead hands out tasks, every developer's autopilot takes its own
     #[command(subcommand)]
     Board(board::BoardCommand),
+    /// Linked queues: tasks of one project that wait for another, or ask it for work
+    #[command(subcommand)]
+    Link(link::LinkCommand),
     /// Chat bots for notes: set them up once, and share them or give a project its own
     #[command(subcommand)]
     Bot(bot::BotCommand),
@@ -374,7 +379,7 @@ enum TaskCommand {
     Show {
         id: String,
         /// Print only this field, as raw text: details, acceptance, result, last_failure, handoff, status,
-        /// kind, agent, model, depends_on, waits_for, changelist, minutes, attempts, title, lane
+        /// kind, agent, model, depends_on, after, waits_for, changelist, minutes, attempts, title, lane
         #[arg(long, value_name = "NAME", conflicts_with = "json")]
         field: Option<String>,
         /// Print the whole task as JSON
@@ -885,6 +890,7 @@ pub fn run() -> Result<()> {
         Command::Notify(NotifyCommand::Test { picture }) => notify_test(&home, &picture),
         Command::Bot(command) => bot::run(&home, command),
         Command::Board(command) => board::run(&home, command),
+        Command::Link(command) => link::run(&home, command),
     }
 }
 
@@ -927,6 +933,46 @@ fn orchestrator(home: &Home, value: &str, jobs: Vec<String>) -> Result<()> {
     }
     say!("  A worker that runs takes it after `autopilot pause` and `autopilot resume`.");
     Ok(())
+}
+
+/// Creates a job from a plan file, for the parts of the program that make queues of their own.
+pub(crate) fn create_job(home: &Home, from: &Path, workdir: &Path) -> Result<JobDir> {
+    create::create(
+        home,
+        create::CreateArgs {
+            from: from.to_path_buf(),
+            workdir: Some(workdir.to_path_buf()),
+            agent: None,
+            model: None,
+            worktree: false,
+            perforce: None,
+            temp_dir: None,
+            state_dir: None,
+            id: None,
+            keep_worktree: false,
+            start: false,
+        },
+    )
+}
+
+/// Splits what a task waits for into tasks of this job and references to other queues.
+fn local_and_linked(after: &[String]) -> (Vec<String>, Vec<String>) {
+    after
+        .iter()
+        .cloned()
+        .partition(|id| !links::is_reference(id))
+}
+
+/// Looks the references up for a task of the job in `dir`.
+fn resolve_links(home: &Home, dir: &JobDir, references: &[String]) -> Result<Vec<store::Link>> {
+    if references.is_empty() {
+        return Ok(Vec::new());
+    }
+    links::check_worker_knows_links(dir)?;
+    references
+        .iter()
+        .map(|reference| links::resolve(home, &dir.id, reference))
+        .collect()
 }
 
 fn resolve_job(home: &Home, id: Option<String>) -> Result<JobDir> {
@@ -1111,7 +1157,9 @@ fn check_ready(home: &Home, dir: &JobDir, job: &Job) -> Result<()> {
             missing.join(", ")
         );
     }
-    if store::try_lock_for(&home.directory_lock(&job.workdir), store::LOCK_PATIENCE)?.is_none() {
+    if store::try_lock_for(&home.directory_lock(&job.workdir), store::LOCK_PATIENCE)?.is_none()
+        && !links::is_linked(home, dir)?
+    {
         bail!(
             "another worker already runs in {} (see `autopilot status --all`)",
             job.workdir.display()
@@ -1443,6 +1491,8 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 .lane
                 .or_else(|| std::env::var("AUTOPILOT_LANE").ok())
                 .unwrap_or_default();
+            let (after, references) = local_and_linked(&args.after);
+            let waits = resolve_links(home, &dir, &references)?;
             if !lane_name(&lane)?.is_empty() && dir.load_job()?.worktree.is_none() {
                 bail!("lanes need a job with a git worktree (this job works in place)");
             }
@@ -1455,9 +1505,9 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             {
                 bail!("a worker session cannot give priority or put a task before another");
             }
-            let place = match (&args.before, args.after.is_empty()) {
+            let place = match (&args.before, after.is_empty()) {
                 (Some(id), _) => Place::Before(id.clone()),
-                (None, false) => Place::After(args.after.clone()),
+                (None, false) => Place::After(after.clone()),
                 (None, true) => Place::Usual,
             };
             let placed = place != Place::Usual || args.priority;
@@ -1473,7 +1523,9 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     agent: args.agent,
                     model: args.model,
                     lane,
-                    depends_on: args.after,
+                    depends_on: after,
+                    after: references,
+                    links: waits,
                     priority: args.priority,
                     follows: checked_task(&queue),
                     ..Default::default()
@@ -1548,12 +1600,14 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 .take(100)
                 .collect();
             let (dir, queue) = open(job)?;
+            let (local, references) = local_and_linked(&after);
+            let waits = resolve_links(home, &dir, &references)?;
             // Behind a task, an order waits for it and takes its place in the list, so it does not
             // jump the queue.
-            let place = if after.is_empty() {
+            let place = if local.is_empty() {
                 Place::Usual
             } else {
-                Place::After(after.clone())
+                Place::After(local.clone())
             };
             let task = queue.add_placed(
                 NewTask {
@@ -1563,7 +1617,9 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     acceptance,
                     kind: if plan { Kind::Plan } else { Kind::Work },
                     priority: after.is_empty(),
-                    depends_on: after.clone(),
+                    depends_on: local,
+                    after: references,
+                    links: waits,
                     ..Default::default()
                 },
                 place,
@@ -1715,7 +1771,14 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
             // First what can be refused, so that a refusal changes nothing.
             if dependency {
-                queue.set_dependencies(&id, after)?;
+                let (local, references) = local_and_linked(&after);
+                let waits = resolve_links(home, &dir, &references)?;
+                links::check_circle(home, &dir.id, &queue.get(&id)?.id, &waits, &local)?;
+                queue.set_dependencies(&id, local)?;
+                queue.update(&id, |task| {
+                    task.after = waits;
+                    Ok(())
+                })?;
             }
             let value = |text: String| Some(text).filter(|t| t != "-");
             queue.update(&id, |task| {
@@ -1846,6 +1909,12 @@ fn task_field(task: &Task, name: &str) -> Result<String> {
         "model" => task.model.clone().unwrap_or_default(),
         "lane" => task.lane.clone(),
         "depends_on" => list(&task.depends_on),
+        "after" => task
+            .after
+            .iter()
+            .map(|link| link.name.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
         "waits_for" => list(&task.waits_for),
         "changelist" => task.changelist.map(|c| c.to_string()).unwrap_or_default(),
         "minutes" => (task.seconds / 60).to_string(),
@@ -1879,6 +1948,7 @@ fn show_task(task: &Task) {
         "model",
         "lane",
         "depends_on",
+        "after",
         "waits_for",
         "changelist",
         "minutes",

@@ -23,6 +23,7 @@ When the user's request is only one of these, run the command from the project f
 | `watch` (what the agents do now) | `autopilot watch --no-follow -n 40` |
 | `limits` | `autopilot limits` |
 | `add <text>` (new work, done next) | `autopilot task order "<text>"` |
+| `team` (who works on what) | `autopilot team status` |
 
 An empty request: ask what the user wants done.
 
@@ -67,6 +68,8 @@ Run `autopilot init` in the project folder. It creates `.autopilot/`, which git 
 - **Agent and model per task:** give a task `"agent"` and `"model"` when the user says who does what ("task 1 with claude, task 2 with agy"). `"roles"` sets them per phase (`plan`, `work`, `review`). `autopilot doctor` shows the installed agents.
 - **Orchestrator:** when the user wants a strong model to lead ("let opus orchestrate"), set `"orchestrator": "claude/opus"` (or `claude/fable`) and give the work a cheaper model in `"roles"`. It plans, checks each finished task and reviews. Allow about two sessions per task in `limits.max_sessions`.
 - **Usage limits:** `"fallback"` lists agents that take over a task when its agent is at its limit. `"on_limit": "wait"` keeps each task with its own agent. Ask the user which other agents may be used: their sessions cost that account's usage.
+- **Other queues:** when the work needs something from another project, run `autopilot link list`. A task waits for a task of a named queue with `"depends_on": ["art:T3"]`, and its sessions can ask that queue for work by themselves (`autopilot link request`). Ask the user before you name a new queue with `autopilot link add <name> <folder>`: its agents then take requests, with every permission.
+- **A team's goal:** when the user wants a goal split among people or queues, `autopilot team lead "<goal>"` does that without asking again, and spends the members' usage. Say so, and wait for a clear yes before you run it.
 - **Parallel work:** tasks in the same `"lane"` run one after another in the same folder; different lanes run at the same time, each in its own git worktree, and are merged and removed when done. Use lanes only for work that touches different files, in a git repository, and join them with `"depends_on"` on a later task without a lane. A plan with lanes makes the whole job work in a git worktree on its own branch, not in place: tell the user that. Without lanes, the job works in place. Add `"hooks": {"worktree_setup": "..."}` when a fresh checkout needs dependencies installed.
 
 ### 3. Get approval

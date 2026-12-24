@@ -309,7 +309,13 @@ pub fn sweep(home: &Home, dry_run: bool) -> Result<Vec<String>> {
         let Some(_guard) = store::try_lock(&dir.worker_lock())? else {
             continue;
         };
-        let state = dir.load_state()?;
+        let state = match dir.load_state() {
+            Ok(state) => state,
+            Err(error) => {
+                done.push(format!("{}: skipped: {error:#}", job.id));
+                continue;
+            }
+        };
         // Each project sets its own rules. A broken project file must not stop the others.
         let config = match Config::for_project(home, &Project::new(job.project())) {
             Ok(config) => config,

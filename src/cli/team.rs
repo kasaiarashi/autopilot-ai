@@ -485,19 +485,29 @@ fn live(status: Status) -> bool {
     )
 }
 
-/// The board tasks of the jobs of this computer's queues, by the id of the board.
-fn held_here(home: &Home, setup: &Setup) -> Result<BTreeMap<String, Held>> {
+/// The board tasks of the jobs of this computer's queues, by the id of the board, and the folders
+/// with a job whose tasks cannot be read.
+fn held_here(home: &Home, setup: &Setup) -> Result<(BTreeMap<String, Held>, Vec<String>)> {
     let folders: Vec<String> = setup
         .queues
         .values()
         .map(|queue| store::normalized(&queue.path))
         .collect();
     let mut held = BTreeMap::new();
+    let mut unread = Vec::new();
     for (dir, job) in home.list_jobs()? {
-        if !folders.contains(&store::normalized(job.project())) {
+        let folder = store::normalized(job.project());
+        if !folders.contains(&folder) {
             continue;
         }
-        let tasks = dir.queue().tasks()?;
+        let tasks = match dir.queue().tasks() {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                say!("{}", ui::warn(format!("job {}: {error:#}", job.id)));
+                unread.push(folder);
+                continue;
+            }
+        };
         for task in tasks.iter().filter(|task| !task.team.is_empty()) {
             let settled = store::settled(&tasks, &task.id) == Some(true);
             held.insert(
@@ -510,7 +520,7 @@ fn held_here(home: &Home, setup: &Setup) -> Result<BTreeMap<String, Held>> {
             );
         }
     }
-    Ok(held)
+    Ok((held, unread))
 }
 
 /// When every agent that this computer would use is at its limit: until when.
@@ -607,7 +617,9 @@ fn commit_of(task: &Task) -> String {
 /// One look at the board: report what the agents did, keep the claims alive, take more tasks while there
 /// is room, hand them to the queues, and start their workers. Returns the board as it is then.
 fn tick(home: &Home, setup: &Setup, slots: usize) -> Result<Board> {
-    let local = held_here(home, setup)?;
+    let (local, unread) = held_here(home, setup)?;
+    // What an unreadable job holds is not known: its queue takes nothing until it can be read.
+    let unknown = |queue: &Joined| unread.contains(&store::normalized(&queue.path));
     let limited = limited_until(home)?;
     let me = setup.who.clone();
     let now = Utc::now();
@@ -661,7 +673,10 @@ fn tick(home: &Home, setup: &Setup, slots: usize) -> Result<Board> {
             }
         }
         board.beat(&me, &beating, now);
-        for queue in setup.queues.keys() {
+        for (queue, joined) in &setup.queues {
+            if unknown(joined) {
+                continue;
+            }
             let busy = local
                 .iter()
                 .filter(|(_, held)| live(held.task.status))
@@ -737,7 +752,7 @@ fn tick(home: &Home, setup: &Setup, slots: usize) -> Result<Board> {
         if item.state != State::Claimed || item.claimed_by != me {
             continue;
         }
-        let Some(queue) = setup.queues.get(&item.queue) else {
+        let Some(queue) = setup.queues.get(&item.queue).filter(|q| !unknown(q)) else {
             continue;
         };
         match local.get(&item.id) {
@@ -767,7 +782,7 @@ fn tick(home: &Home, setup: &Setup, slots: usize) -> Result<Board> {
     }
     // A worker that the user paused or stopped stays so.
     let mut started = Vec::new();
-    for held in held_here(home, setup)?.into_values() {
+    for held in held_here(home, setup)?.0.into_values() {
         let held_back = matches!(
             held.dir.load_state()?.status,
             JobStatus::Paused | JobStatus::Stopped
@@ -1159,7 +1174,7 @@ fn show(home: &Home, setup: &Setup, board: &Board) -> Result<()> {
             member.queues.join(", ")
         );
     }
-    let local = held_here(home, setup)?;
+    let local = held_here(home, setup)?.0;
     say!("\n{}", paint(BOLD, "Tasks"));
     if board.items.is_empty() {
         say!("  None yet.");

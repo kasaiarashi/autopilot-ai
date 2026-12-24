@@ -401,7 +401,7 @@ impl Shared {
         let waiting = match result {
             Delivery::Done => {
                 let now = self.dir.queue().get(&task.id)?;
-                if self.accept(&now, place)? {
+                if self.accept(&now, place, outcome)? {
                     outcome.done = 1;
                 }
                 return Ok(());
@@ -420,6 +420,22 @@ impl Shared {
                 return Ok(());
             }
         };
+        self.wait_for_delivery(
+            task,
+            &waiting,
+            "Its files stay in its changelist. The worker tries again.",
+            outcome,
+        )
+    }
+
+    /// The task is finished and waits to be delivered: no failure, and no attempt counted.
+    fn wait_for_delivery(
+        &self,
+        task: &Task,
+        waiting: &str,
+        kept: &str,
+        outcome: &mut Outcome,
+    ) -> Result<()> {
         outcome.deferred = true;
         // One note when the wait begins, not one for each try.
         if task.status != Status::Delivering {
@@ -434,11 +450,7 @@ impl Shared {
             self.notify(
                 Level::Warning,
                 &format!("task {} is not delivered yet", task.id),
-                vec![
-                    task.title.clone(),
-                    waiting,
-                    "Its files stay in its changelist. The worker tries again.".to_string(),
-                ],
+                vec![task.title.clone(), waiting.to_string(), kept.to_string()],
             );
         }
         Ok(())
@@ -519,7 +531,18 @@ impl Shared {
 
     /// Puts the committed task on trunk: brings it up to date, checks it again when trunk moved, pushes. A
     /// push that lost a race starts again. `Err` is what the next session must fix.
-    fn deliver_to_trunk(
+    fn deliver_to_trunk(&self, task: &Task, place: &Place, link: &board::Link) -> Result<Trunk> {
+        Ok(match self.try_trunk(task, place, link)? {
+            Ok(sha) => Trunk::Delivered(sha),
+            // No session can mend a remote that does not answer: that is no failure of the task.
+            Err(why) if !git::succeeds(&place.folder, &["ls-remote", "-q", &link.remote]) => {
+                Trunk::Unreachable(why)
+            }
+            Err(why) => Trunk::Failed(why),
+        })
+    }
+
+    fn try_trunk(
         &self,
         task: &Task,
         place: &Place,
@@ -592,7 +615,7 @@ impl Shared {
 
     /// What follows a task that passed its checks: the commit in a job worktree, then the hook.
     /// Returns false when the commit failed, which counts as a failed attempt.
-    fn accept(&self, task: &Task, place: &Place) -> Result<bool> {
+    fn accept(&self, task: &Task, place: &Place, outcome: &mut Outcome) -> Result<bool> {
         if self.job.worktree.is_some() {
             let committed = {
                 let _guard = self.git.lock();
@@ -603,14 +626,39 @@ impl Shared {
                 return Ok(false);
             }
         }
+        self.finish_accepted(task, place, outcome)
+    }
+
+    /// Tries again to put a committed task on trunk, after the remote did not answer.
+    pub fn retry_trunk(&self, task: &Task, place: &Place, outcome: &mut Outcome) -> Result<()> {
+        if let Some(why) = self.taken_back(task)? {
+            self.log(&format!("task {}: {why}", task.id));
+            outcome.blocked = 1;
+            return self.dir.queue().update(&task.id, |t| {
+                t.status = Status::Blocked;
+                t.result = why.clone();
+                Ok(())
+            });
+        }
+        if self.finish_accepted(task, place, outcome)? {
+            outcome.done = 1;
+        }
+        Ok(())
+    }
+
+    /// The part of `accept` after the commit: trunk, then done. Returns false when the task is not done.
+    fn finish_accepted(&self, task: &Task, place: &Place, outcome: &mut Outcome) -> Result<bool> {
         let mut commit = String::new();
         if let Some(link) = &self.job.board {
             match self.deliver_to_trunk(task, place, link)? {
-                Ok(sha) => commit = sha,
-                Err(why) => {
-                    if self.stop_requested() {
-                        return Ok(false);
-                    }
+                Trunk::Delivered(sha) => commit = sha,
+                _ if self.stop_requested() => return Ok(false),
+                Trunk::Unreachable(why) => {
+                    let kept = "The task is committed here. The worker tries again.";
+                    self.wait_for_delivery(task, &why, kept, outcome)?;
+                    return Ok(false);
+                }
+                Trunk::Failed(why) => {
                     self.count_failure(&task.id, &why)?;
                     return Ok(false);
                 }
@@ -641,6 +689,15 @@ impl Shared {
         }
         Ok(true)
     }
+}
+
+/// What a try to put a task on trunk came to.
+enum Trunk {
+    Delivered(String),
+    /// The next session of the task must mend this.
+    Failed(String),
+    /// The remote does not answer.
+    Unreachable(String),
 }
 
 /// Where something runs.
@@ -1457,7 +1514,7 @@ fn verify_done(shared: &Shared, judged: &Judged, outcome: &mut Outcome) -> Resul
         let result = deliver::deliver(shared, place, task)?;
         return shared.settle(task, place, result, outcome);
     }
-    if shared.accept(task, place)? {
+    if shared.accept(task, place, outcome)? {
         outcome.done = 1;
     }
     Ok(())

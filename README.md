@@ -184,6 +184,8 @@ The lead can `board release B3 [--to email]` (take a task back from whoever hold
 - **No network:** agents go on with what they have. Their delivery to trunk and their reports are tried again.
 - The board job needs a git remote (`--remote` if it is not `origin`) and runs agents with every permission, like any autopilot job.
 
+**When the remote does not answer**, a finished task waits and is delivered later; no attempt is counted. A git command that hangs is ended (10 minutes for `fetch`, `push`, `clone` and `ls-remote`, 60 for the others).
+
 ## Linked queues
 
 Two projects (or two jobs of one project) can depend on each other. Name the other project once, then a task waits for one of its tasks, and a session can ask it for work.

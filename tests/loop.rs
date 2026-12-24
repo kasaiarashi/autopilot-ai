@@ -164,6 +164,14 @@ fn main() {
             perforce_a_linked_queue_is_told_the_changelist,
         ),
         (
+            "a_git_queue_of_a_team_delivers_to_trunk",
+            a_git_queue_of_a_team_delivers_to_trunk,
+        ),
+        (
+            "perforce_a_queue_of_a_team_reports_its_changelist",
+            perforce_a_queue_of_a_team_reports_its_changelist,
+        ),
+        (
             "a_session_reports_only_its_own_task",
             a_session_reports_only_its_own_task,
         ),
@@ -2615,6 +2623,78 @@ fn perforce_a_linked_queue_is_told_the_changelist() {
     let met = tasks(&second)[0].after[0].met.clone().unwrap();
     assert!(met.changelist.is_some(), "{met:?}");
     assert_eq!(met.delivery, Delivery::Submit);
+}
+
+/// A repository that holds only a team's board, with this computer joined to it for `queue`.
+fn a_team_of_one(rig: &Rig, queue: &str) {
+    let remote = rig.home.parent().unwrap().join("team.git");
+    git(
+        rig.home.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    let url = remote.to_str().unwrap();
+    rig.ok(&["team", "init", url]);
+    let queue = format!("{queue}={}", rig.project.display());
+    rig.ok(&["team", "join", url, "--queue", &queue]);
+}
+
+/// Looks at the board until the status of the team holds `wanted`.
+fn team_until(rig: &Rig, wanted: &str) -> String {
+    let mut text = String::new();
+    wait_until(wanted, || {
+        rig.ok(&["team", "work", "--once"]);
+        thread::sleep(Duration::from_millis(300));
+        text = rig.ok(&["team", "status"]);
+        text.contains(wanted)
+    });
+    text
+}
+
+fn a_git_queue_of_a_team_delivers_to_trunk() {
+    let rig = Rig::new().with_git();
+    let origin = rig.home.parent().unwrap().join("origin.git");
+    git(
+        rig.home.parent().unwrap(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &rig.project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&rig.project, &["push", "-q", "-u", "origin", "main"]);
+    a_team_of_one(&rig, "game");
+    rig.ok(&[
+        "team",
+        "assign",
+        "make it",
+        "--queue",
+        "game",
+        "--verify",
+        &exists("B1.ok"),
+    ]);
+    rig.script_for("B1", &["fake work"]);
+    team_until(&rig, " done ");
+    let files = git(&origin, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(files.contains("B1.ok"), "{files}");
+}
+
+fn perforce_a_queue_of_a_team_reports_its_changelist() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    a_team_of_one(&rig, "cherry");
+    rig.ok(&["team", "assign", "edit it", "--queue", "cherry"]);
+    rig.script_for("B1", &["fake p4-edit"]);
+    let text = team_until(&rig, " done ");
+    assert!(text.contains("CL "), "{text}");
+    the_user_is_untouched(&rig);
 }
 
 fn a_session_reports_only_its_own_task() {

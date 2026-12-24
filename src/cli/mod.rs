@@ -914,9 +914,11 @@ fn orchestrator(home: &Home, value: &str, jobs: Vec<String>) -> Result<()> {
         }
         found.push((dir, job));
     }
-    for (dir, mut job) in found {
-        job.orchestrator = value.clone();
-        store::write_json(&dir.job_file(), &job)?;
+    for (dir, job) in found {
+        dir.change_job(|job| {
+            job.orchestrator = value.clone();
+            Ok(())
+        })?;
         let said = value.as_deref().unwrap_or("as the settings say");
         say!(
             "{}",
@@ -1109,7 +1111,7 @@ fn check_ready(home: &Home, dir: &JobDir, job: &Job) -> Result<()> {
             missing.join(", ")
         );
     }
-    if store::try_lock(&home.directory_lock(&job.workdir))?.is_none() {
+    if store::try_lock_for(&home.directory_lock(&job.workdir), store::LOCK_PATIENCE)?.is_none() {
         bail!(
             "another worker already runs in {} (see `autopilot status --all`)",
             job.workdir.display()
@@ -1275,6 +1277,7 @@ fn job(home: &Home, command: JobCommand) -> Result<()> {
         }
         JobCommand::Complete { summary, job } => {
             let dir = resolve_job(home, job)?;
+            own_job_only(&dir)?;
             if summary.trim().is_empty() {
                 bail!("a summary is needed");
             }
@@ -1283,6 +1286,34 @@ fn job(home: &Home, command: JobCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// A session works on the queue of its own job. Without this, `--job` would reach every queue of the
+/// computer.
+fn own_job_only(dir: &JobDir) -> Result<()> {
+    if std::env::var_os("AUTOPILOT_SESSION").is_some() {
+        let own = std::env::var("AUTOPILOT_JOB").unwrap_or_default();
+        if !own.is_empty() && own != dir.id {
+            bail!(
+                "this session works on job '{own}' and cannot change job '{}'. To ask another queue for work, use `autopilot link request`",
+                dir.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The task that the session's check is about, when the session is a check: what it adds fixes that task.
+fn checked_task(queue: &store::Queue) -> String {
+    let Ok(own) = std::env::var("AUTOPILOT_TASK") else {
+        return String::new();
+    };
+    queue
+        .get(&own)
+        .ok()
+        .filter(|task| task.kind == Kind::Check)
+        .and_then(|task| task.depends_on.into_iter().next())
+        .unwrap_or_default()
 }
 
 /// A session reports on its own task only: other sessions can run beside it.
@@ -1401,6 +1432,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
         }
         TaskCommand::Add(args) => {
             let (dir, queue) = open(args.job)?;
+            own_job_only(&dir)?;
             let kind = match (&args.command, args.plan) {
                 (Some(_), _) => Kind::Command,
                 (None, true) => Kind::Plan,
@@ -1443,6 +1475,8 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     lane,
                     depends_on: args.after,
                     priority: args.priority,
+                    follows: checked_task(&queue),
+                    ..Default::default()
                 },
                 place.clone(),
             )?;
@@ -1572,6 +1606,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
         } => {
             own_task_only(&id)?;
             let (dir, queue) = open(job)?;
+            own_job_only(&dir)?;
             if std::env::var_os("AUTOPILOT_SESSION").is_some()
                 && dir.load_job()?.perforce != Delivery::Off
                 && queue.get(&id)?.kind == Kind::Work
@@ -1582,22 +1617,20 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     "this job is in Perforce: report with --changelist <number>, or --no-changes if no file changed"
                 );
             }
-            queue.update(&id, |task| {
-                task.changelist = changelist;
-                Ok(())
-            })?;
             // A session's word is checked first; the worker then marks the task done.
             let status = if std::env::var_os("AUTOPILOT_SESSION").is_some() {
                 Status::Reported
             } else {
                 Status::Done
             };
-            queue.finish(&id, status, &result)?;
+            queue.report(&id, status, &result, changelist)?;
             say!("{}", ui::ok(format!("Task {id} is reported done.")));
         }
         TaskCommand::Block { id, reason, job } => {
             own_task_only(&id)?;
-            open(job)?.1.finish(&id, Status::Blocked, &reason)?;
+            let (dir, queue) = open(job)?;
+            own_job_only(&dir)?;
+            queue.finish(&id, Status::Blocked, &reason)?;
             say!("{}", ui::warn(format!("Task {id} is blocked.")));
         }
         TaskCommand::Cancel { id, reason, job } => {
@@ -1673,6 +1706,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 );
             }
             let (dir, queue) = open(job)?;
+            own_job_only(&dir)?;
             if orchestrator && queue.get(&id)?.status != Status::Open {
                 bail!("only a task that waits can be changed: add a new task instead");
             }
@@ -1726,7 +1760,8 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             if !deciding {
                 refuse_inside_session("reopen tasks")?;
             }
-            let (_, queue) = open(job)?;
+            let (dir, queue) = open(job)?;
+            own_job_only(&dir)?;
             if deciding {
                 let decision = note.trim();
                 if decision.is_empty() {
@@ -2129,6 +2164,7 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
     // The permissions of one project's session are kept in your own file: a project's file cannot set
     // them.
     let path = if key == "session-permissions" && in_project {
+        let _guard = store::lock(&home.root().join("config.lock"))?;
         let mut config = Config::load(home)?;
         let folder = current_project(home)?.folder().to_path_buf();
         config
@@ -2151,6 +2187,7 @@ fn config(home: &Home, command: ConfigCommand) -> Result<()> {
         project.write_setting(&key, value.is_some().then_some(&checked))?;
         project.config_file()
     } else {
+        let _guard = store::lock(&home.root().join("config.lock"))?;
         let mut config = Config::load(home)?;
         set_value(&mut config, &key, value)?;
         config.save(home)?;

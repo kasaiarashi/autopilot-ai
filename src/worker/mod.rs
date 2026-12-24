@@ -94,18 +94,13 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     let config = Config::for_project(home, &project)?;
     // A worker that was started by the one before it, for a newer program, waits until that one lets go.
     let handed_over = dir.handoff_file().exists();
-    let lock = |path: &std::path::Path| -> Result<Option<store::Lock>> {
-        let began = Instant::now();
-        loop {
-            if let Some(lock) = store::try_lock(path)? {
-                return Ok(Some(lock));
-            }
-            if !handed_over || began.elapsed() > HANDOFF_WAIT {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
+    // Cleanup and a look at whether a worker runs hold a lock for a moment: that is no other worker.
+    let patience = if handed_over {
+        HANDOFF_WAIT
+    } else {
+        store::LOCK_PATIENCE
     };
+    let lock = |path: &std::path::Path| store::try_lock_for(path, patience);
     let Some(_job_lock) = lock(&dir.worker_lock())? else {
         bail!("a worker already runs job {}", job.id);
     };
@@ -127,8 +122,15 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
     }
     fs::create_dir_all(&job.temp)
         .with_context(|| format!("cannot create the temp folder {}", job.temp.display()))?;
-    remove_if_present(&dir.stop_file())?;
-    remove_if_present(&dir.pause_file())?;
+    // A request that came while one worker handed the job to the next holds for the next.
+    if !handed_over {
+        remove_if_present(&dir.stop_file())?;
+        remove_if_present(&dir.pause_file())?;
+    }
+    store::write_atomic(
+        &dir.version_file(),
+        &format!("{}\n", env!("CARGO_PKG_VERSION")),
+    )?;
     store::write_atomic(&dir.pid_file(), &format!("{}\n", std::process::id()))?;
 
     let mut state = dir.load_state()?;
@@ -502,24 +504,19 @@ impl Worker {
             if !task.needs_check || task.status != Status::Done {
                 continue;
             }
-            if self.shared.job.orchestrator(&self.shared.config).is_some() {
-                let check = NewTask {
-                    title: format!("Check {}: {}", task.id, task.title),
-                    kind: Kind::Check,
-                    details: format!(
-                        "Done by {}.\n\nTask: {}\n{}\n\nIt was to meet: {}\n\nIts report: {}",
-                        task.ran_by, task.title, task.details, task.acceptance, task.result
-                    ),
-                    lane: task.lane.clone(),
-                    depends_on: vec![task.id.clone()],
-                    ..Default::default()
-                };
-                queue.add_placed(check, store::Place::After(vec![task.id.clone()]))?;
-            }
-            queue.update(&task.id, |t| {
-                t.needs_check = false;
-                Ok(())
-            })?;
+            let orchestrated = self.shared.job.orchestrator(&self.shared.config).is_some();
+            let check = orchestrated.then(|| NewTask {
+                title: format!("Check {}: {}", task.id, task.title),
+                kind: Kind::Check,
+                details: format!(
+                    "Done by {}.\n\nTask: {}\n{}\n\nIt was to meet: {}\n\nIts report: {}",
+                    task.ran_by, task.title, task.details, task.acceptance, task.result
+                ),
+                lane: task.lane.clone(),
+                depends_on: vec![task.id.clone()],
+                ..Default::default()
+            });
+            queue.add_check(&task.id, check)?;
         }
         Ok(())
     }

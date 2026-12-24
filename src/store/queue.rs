@@ -1,7 +1,7 @@
 //! The task queue (`tasks.json`). Every change takes a file lock, so the worker, the sessions and the user
 //! can change the queue at the same time.
 
-use super::{lock, now, read_json, write_json};
+use super::{Delivery, lock, now, read_json, write_json};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -95,6 +95,54 @@ pub struct Task {
     #[serde(default)]
     pub last_failure: String,
     pub updated: String,
+    /// Tasks of other queues that must be done first. Kept apart from `depends_on`: they are not in this
+    /// list, so their order says nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<Link>,
+    /// The task that this one was added to fix, after its check. What waits for that task waits for this
+    /// one too.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub follows: String,
+    /// How often a session of this task asked another queue for work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub requests: u32,
+    /// The projects that asked for this task, the first first. A request never goes back to one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
+    /// The item of the team board that this task is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub team: String,
+}
+
+fn is_zero(number: &u32) -> bool {
+    *number == 0
+}
+
+/// A task of another queue that a task waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    /// How it was named, such as `art:T3`.
+    pub name: String,
+    /// The job that holds it. Empty for an item of the team board.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job: String,
+    pub task: String,
+    /// What the other task came to, once it is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub met: Option<Met>,
+}
+
+/// The work of another queue that a task builds on. Copied onto the task, so that it outlives the other
+/// job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Met {
+    pub title: String,
+    pub result: String,
+    pub changelist: Option<u32>,
+    pub delivery: Delivery,
+    /// The project folder of the other queue. Empty when it is on another computer.
+    pub folder: String,
 }
 
 /// Where a new task goes in the list of the queue. The worker takes tasks in the order of the list, except
@@ -132,6 +180,16 @@ pub struct NewTask {
     pub model: Option<String>,
     pub lane: String,
     pub depends_on: Vec<String>,
+    /// Tasks of other queues, as `queue:task`. Whoever adds the task resolves them into `links`.
+    pub after: Vec<String>,
+    #[serde(skip)]
+    pub links: Vec<Link>,
+    #[serde(skip)]
+    pub follows: String,
+    #[serde(skip)]
+    pub chain: Vec<String>,
+    #[serde(skip)]
+    pub team: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -320,15 +378,40 @@ impl Queue {
 
     /// Ends a task as done or blocked.
     pub fn finish(&self, id: &str, status: Status, result: &str) -> Result<()> {
+        self.update(id, |task| end(task, status, result))
+    }
+
+    /// Ends a task with the changelist that holds its work. Nothing changes when the report is refused.
+    pub fn report(
+        &self,
+        id: &str,
+        status: Status,
+        result: &str,
+        changelist: Option<u32>,
+    ) -> Result<()> {
         self.update(id, |task| {
-            if matches!(
-                task.status,
-                Status::Reported | Status::Delivering | Status::Done | Status::Blocked
-            ) {
-                bail!("task '{}' is already finished", task.id);
+            end(task, status, result)?;
+            task.changelist = changelist;
+            Ok(())
+        })
+    }
+
+    /// Puts the orchestrator's check right behind a task and notes that it is asked for, in one change.
+    /// With no check, only the wish for one is dropped.
+    pub fn add_check(&self, checked: &str, check: Option<NewTask>) -> Result<()> {
+        self.mutate(|tasks| {
+            let at = position(tasks, checked)?;
+            if !tasks[at].needs_check {
+                return Ok(());
             }
-            task.status = status;
-            task.result = result.to_string();
+            tasks[at].needs_check = false;
+            tasks[at].updated = now();
+            if let Some(check) = check {
+                let mut task = build(tasks, check)?;
+                task.follows = tasks[at].id.clone();
+                tasks.insert(at + 1, task);
+                check_lane_order(tasks)?;
+            }
             Ok(())
         })
     }
@@ -355,6 +438,18 @@ impl Queue {
         write_json(&self.path, &file)?;
         Ok(value)
     }
+}
+
+fn end(task: &mut Task, status: Status, result: &str) -> Result<()> {
+    if matches!(
+        task.status,
+        Status::Reported | Status::Delivering | Status::Done | Status::Blocked | Status::Cancelled
+    ) {
+        bail!("task '{}' is already finished", task.id);
+    }
+    task.status = status;
+    task.result = result.to_string();
+    Ok(())
 }
 
 /// Moves one open task inside the list.
@@ -479,9 +574,10 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
     }
     let find_task = |id: &String| tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id));
     let delivering = |id: &String| find_task(id).is_some_and(|t| t.status == Status::Delivering);
-    // A task that waits for a delivery is passed over: the queue goes on without it.
+    // A task that waits for a delivery or for another queue is passed over: the queue goes on without it.
     let passed_over = |task: &Task| {
-        task.depends_on.iter().any(delivering)
+        waits_on_link(task)
+            || task.depends_on.iter().any(delivering)
             || task.waits_for.iter().any(|id| {
                 find_task(id).is_some_and(|t| !matches!(t.status, Status::Done | Status::Cancelled))
             })
@@ -513,41 +609,103 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
         .collect()
 }
 
-/// A side lane is merged only when all its tasks are done. So two lanes must not wait for each other.
+/// Is the work of this task finished for good: done, checked, and every task that was added to fix it
+/// too? `None`: the queue has no such task.
+pub fn settled(tasks: &[Task], id: &str) -> Option<bool> {
+    let task = tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id))?;
+    Some(
+        task.status == Status::Done
+            && !task.needs_check
+            && tasks
+                .iter()
+                .filter(|t| t.follows.eq_ignore_ascii_case(&task.id))
+                .all(|t| t.status == Status::Cancelled || settled(tasks, &t.id) == Some(true)),
+    )
+}
+
+/// Is a task of another queue still to be done before this one?
+pub fn waits_on_link(task: &Task) -> bool {
+    task.after.iter().any(|link| link.met.is_none())
+}
+
+/// A side lane is merged only when all its tasks are done, and each lane takes its tasks in order. So
+/// tasks of different lanes must not wait for each other, also not through the main lane.
 fn check_lane_order(tasks: &[Task]) -> Result<()> {
-    let lane_of = |id: &String| {
-        tasks
+    // Inside one lane, `check_ahead` sees to the order.
+    if tasks.iter().all(|t| t.lane.is_empty()) {
+        return Ok(());
+    }
+    let mut waiting: Vec<usize> = (0..tasks.len())
+        .filter(|&i| is_waiting(&tasks[i]))
+        .collect();
+    // The order in which a lane takes them.
+    waiting.sort_by_key(|&i| (tasks[i].status != Status::Active, !tasks[i].priority, i));
+    let mut needs: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
+    for (at, &me) in waiting.iter().enumerate() {
+        let lane = &tasks[me].lane;
+        if let Some(&before) = waiting[..at]
             .iter()
-            .find(|t| t.id.eq_ignore_ascii_case(id))
-            .map(|t| t.lane.as_str())
-    };
-    // The side lanes that a lane waits for.
-    let waits_for = |lane: &str| -> Vec<&str> {
-        tasks
-            .iter()
-            .filter(|t| t.lane == lane)
-            .flat_map(|t| t.depends_on.iter().filter_map(&lane_of))
-            .filter(|other| *other != lane && !other.is_empty())
-            .collect()
-    };
-    for task in tasks.iter().filter(|t| !t.lane.is_empty()) {
-        let start = task.lane.as_str();
-        let mut seen: Vec<&str> = Vec::new();
-        let mut next = waits_for(start);
-        while let Some(lane) = next.pop() {
-            if lane == start {
-                bail!(
-                    "the lanes depend on each other: lane '{start}' would wait for itself. \
-                     Move the tasks that depend on each other into one lane"
-                );
-            }
-            if !seen.contains(&lane) {
-                seen.push(lane);
-                next.extend(waits_for(lane));
+            .rev()
+            .find(|&&i| tasks[i].lane == *lane)
+        {
+            needs[me].push(before);
+        }
+        for id in &tasks[me].depends_on {
+            let Ok(other) = position(tasks, id) else {
+                continue;
+            };
+            let from = &tasks[other].lane;
+            if from != lane && !from.is_empty() {
+                // All of the other lane, which is merged only when it is empty.
+                needs[me].extend(waiting.iter().filter(|&&i| tasks[i].lane == *from));
+            } else if is_waiting(&tasks[other]) {
+                needs[me].push(other);
             }
         }
     }
+    if let Some(circle) = circle(&needs) {
+        let lane = circle
+            .iter()
+            .map(|&i| tasks[i].lane.as_str())
+            .find(|lane| !lane.is_empty())
+            .unwrap_or("main");
+        bail!(
+            "the lanes depend on each other: lane '{lane}' would wait for itself. \
+             Move the tasks that depend on each other into one lane"
+        );
+    }
     Ok(())
+}
+
+/// The nodes of one circle of a graph, when it has one.
+fn circle(needs: &[Vec<usize>]) -> Option<Vec<usize>> {
+    fn visit(
+        node: usize,
+        needs: &[Vec<usize>],
+        seen: &mut [u8],
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        match seen[node] {
+            1 => {
+                let from = path.iter().position(|&i| i == node)?;
+                return Some(path[from..].to_vec());
+            }
+            2 => return None,
+            _ => {}
+        }
+        seen[node] = 1;
+        path.push(node);
+        for &next in &needs[node] {
+            if let Some(found) = visit(next, needs, seen, path) {
+                return Some(found);
+            }
+        }
+        path.pop();
+        seen[node] = 2;
+        None
+    }
+    let mut seen = vec![0; needs.len()];
+    (0..needs.len()).find_map(|node| visit(node, needs, &mut seen, &mut Vec::new()))
 }
 
 fn build(existing: &[Task], new: NewTask) -> Result<Task> {
@@ -590,7 +748,15 @@ fn build(existing: &[Task], new: NewTask) -> Result<Task> {
         depends_on.push(found.id.clone());
     }
     let named = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+    if new.links.len() < new.after.len() {
+        bail!("task '{id}' names tasks of other queues that were not looked up");
+    }
     Ok(Task {
+        after: new.links,
+        follows: new.follows,
+        requests: 0,
+        chain: new.chain,
+        team: new.team,
         agent: named(new.agent),
         model: named(new.model),
         lane: lane_name(&new.lane)?,
@@ -993,5 +1159,75 @@ mod tests {
             queue.cancel("T2", "").is_err(),
             "a running task is not cancelled"
         );
+    }
+
+    #[test]
+    fn a_cancelled_task_is_not_ended_and_a_refused_report_changes_nothing() {
+        let (_dir, queue) = queue();
+        queue.add(named("a")).unwrap();
+        queue.cancel("T1", "not needed").unwrap();
+        assert!(queue.finish("T1", Status::Done, "did it").is_err());
+        assert!(
+            queue
+                .report("T1", Status::Reported, "did it", Some(7))
+                .is_err()
+        );
+        let task = queue.get("T1").unwrap();
+        assert_eq!(task.status, Status::Cancelled);
+        assert_eq!(task.changelist, None);
+    }
+
+    #[test]
+    fn lanes_cannot_wait_for_each_other_through_the_main_lane() {
+        let (_dir, queue) = queue();
+        queue.add(named("first")).unwrap();
+        queue.add(named("second")).unwrap();
+        let side = |title: &str, needs: &[&str]| NewTask {
+            title: title.into(),
+            lane: "side".into(),
+            depends_on: needs.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
+        // The side lane waits for T2, and T1, ahead of T2, for the side lane.
+        queue.add(side("third", &["T2"])).unwrap();
+        let error = queue
+            .set_dependencies("T1", vec!["T3".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("would stand behind") || error.contains("each other"),
+            "{error}"
+        );
+        assert!(queue.get("T1").unwrap().depends_on.is_empty());
+    }
+
+    #[test]
+    fn work_is_settled_when_its_check_and_fixes_are_done() {
+        let (_dir, queue) = queue();
+        queue.add(named("work")).unwrap();
+        queue
+            .update("T1", |t| {
+                t.status = Status::Done;
+                t.needs_check = true;
+                Ok(())
+            })
+            .unwrap();
+        let settled_now = |queue: &Queue| settled(&queue.tasks().unwrap(), "T1").unwrap();
+        assert!(!settled_now(&queue), "the check is still to come");
+        queue.add_check("T1", Some(named("check"))).unwrap();
+        queue.add_check("T1", Some(named("check"))).unwrap();
+        assert_eq!(queue.tasks().unwrap().len(), 2, "one check only");
+        assert!(!settled_now(&queue));
+        let fix = queue
+            .add(NewTask {
+                title: "fix".into(),
+                follows: "T1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        queue.finish("T2", Status::Done, "looked").unwrap();
+        assert!(!settled_now(&queue));
+        queue.finish(&fix.id, Status::Done, "fixed").unwrap();
+        assert!(settled_now(&queue));
     }
 }

@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// The state of the files that differ from the last commit, at one moment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,12 +23,11 @@ fn raw(folder: &Path, arguments: &[&str], index: Option<&Path>) -> Result<Vec<u8
         .args(["-c", "core.quotepath=false"])
         .arg("-C")
         .arg(folder)
-        .args(arguments)
-        .stdin(Stdio::null());
+        .args(arguments);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let output = command.output().context("cannot run git")?;
+    let output = git::complete(command, arguments)?;
     if !output.status.success() {
         bail!(
             "git {} failed: {}",

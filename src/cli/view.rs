@@ -579,8 +579,13 @@ pub fn list(home: &Home) -> Result<()> {
         )
     );
     for (dir, job) in &jobs {
-        let state = dir.load_state()?;
-        let tasks = dir.queue().tasks()?;
+        let (state, tasks) = match read_job(dir) {
+            Ok(read) => read,
+            Err(error) => {
+                say!("{}", ui::warn(format!("{}: {error:#}", job.id)));
+                continue;
+            }
+        };
         let (label, style, icon) = shown_status(&state, dir.is_running());
         let (done, _) = counts(&tasks);
         say!(
@@ -599,6 +604,10 @@ pub fn list(home: &Home) -> Result<()> {
         );
     }
     limit_lines(home)
+}
+
+fn read_job(dir: &JobDir) -> Result<(JobState, Vec<Task>)> {
+    Ok((dir.load_state()?, dir.queue().tasks()?))
 }
 
 pub fn json(dir: &JobDir, job: &Job) -> Result<()> {

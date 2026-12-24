@@ -172,6 +172,18 @@ fn main() {
             perforce_a_queue_of_a_team_reports_its_changelist,
         ),
         (
+            "an_unreachable_trunk_costs_a_task_no_attempt",
+            an_unreachable_trunk_costs_a_task_no_attempt,
+        ),
+        (
+            "a_newer_worker_counts_on_toward_the_limits_of_the_job",
+            a_newer_worker_counts_on_toward_the_limits_of_the_job,
+        ),
+        (
+            "a_job_with_broken_files_does_not_hide_the_others",
+            a_job_with_broken_files_does_not_hide_the_others,
+        ),
+        (
             "a_session_reports_only_its_own_task",
             a_session_reports_only_its_own_task,
         ),
@@ -385,6 +397,23 @@ fn fake_agent(arguments: &[String]) -> i32 {
         // Does the work that the verify command looks for, then reports.
         "work" => {
             fs::write(format!("{task}.ok"), "ok").unwrap();
+            report(&["task", "done", &task, "--result", "did it"]);
+        }
+        // Does the work, and the remote named in `<home>/remote` is gone before the delivery.
+        "offline" => {
+            fs::write(format!("{task}.ok"), "ok").unwrap();
+            let remote = fs::read_to_string(home.join("remote")).unwrap();
+            fs::rename(&remote, format!("{remote}.away")).unwrap();
+            report(&["task", "done", &task, "--result", "did it"]);
+        }
+        // Does the task while a newer program is installed.
+        "upgrade" => {
+            let program = env!("CARGO_BIN_EXE_autopilot");
+            fs::write(
+                home.join("installed-program"),
+                format!("999.0.0\n{program}\n"),
+            )
+            .unwrap();
             report(&["task", "done", &task, "--result", "did it"]);
         }
         "fix-job" => {
@@ -2683,6 +2712,94 @@ fn a_git_queue_of_a_team_delivers_to_trunk() {
     team_until(&rig, " done ");
     let files = git(&origin, &["ls-tree", "-r", "--name-only", "main"]);
     assert!(files.contains("B1.ok"), "{files}");
+}
+
+fn an_unreachable_trunk_costs_a_task_no_attempt() {
+    let rig = Rig::new().with_git();
+    let origin = rig.home.parent().unwrap().join("origin.git");
+    git(
+        rig.home.parent().unwrap(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &rig.project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&rig.project, &["push", "-q", "-u", "origin", "main"]);
+    a_team_of_one(&rig, "game");
+    fs::write(rig.home.join("remote"), origin.to_str().unwrap()).unwrap();
+    rig.ok(&[
+        "team",
+        "assign",
+        "make it",
+        "--queue",
+        "game",
+        "--verify",
+        &exists("B1.ok"),
+    ]);
+    rig.script_for("B1", &["fake offline"]);
+    rig.ok(&["team", "work", "--once"]);
+    let job = Home::new(&rig.home).open_job("board").unwrap();
+    wait_until("the delivery waits", || {
+        tasks(&job).iter().any(|t| t.status == Status::Delivering)
+    });
+    // Many tries later, nothing is counted against the task.
+    thread::sleep(Duration::from_secs(3));
+    let task = tasks(&job).remove(0);
+    assert_eq!(task.status, Status::Delivering, "{task:?}");
+    assert_eq!(task.attempts, 0, "{task:?}");
+
+    fs::rename(format!("{}.away", origin.display()), &origin).unwrap();
+    wait_until("it is delivered", || tasks(&job)[0].status == Status::Done);
+    let files = git(&origin, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(files.contains("B1.ok"), "{files}");
+}
+
+fn a_newer_worker_counts_on_toward_the_limits_of_the_job() {
+    let rig = Rig::new();
+    let job = rig.create(serde_json::json!({
+        "limits": { "max_sessions": 1 },
+        "tasks": [
+            { "id": "A1", "title": "a" },
+            { "id": "A2", "title": "b" }
+        ]
+    }));
+    rig.script_for("A1", &["fake upgrade"]);
+    rig.script_for("A2", &["fake done"]);
+    rig.ok(&["start", &job.id]);
+    let log = || fs::read_to_string(job.root().join("worker.log")).unwrap_or_default();
+    wait_until("the job is handed over", || {
+        rig.ok(&["status", &job.id]);
+        log().contains("handing the job over")
+    });
+    // Else every newer worker hands over again.
+    fs::remove_file(rig.home.join("installed-program")).unwrap();
+    wait_until("the limit ends the job", || {
+        job.load_state().unwrap().status == JobStatus::Failed
+    });
+    assert_eq!(tasks(&job)[1].status, Status::Open);
+}
+
+fn a_job_with_broken_files_does_not_hide_the_others() {
+    let rig = Rig::new();
+    let broken = rig.create(serde_json::json!({ "title": "Broken", "tasks": one_task("A1", "a") }));
+    let sound = rig.create(serde_json::json!({ "title": "Sound", "tasks": one_task("A1", "a") }));
+    fs::write(broken.root().join("tasks.json"), "{ half").unwrap();
+    for arguments in [["job", "list"], ["status", "--all"]] {
+        let text = rig.ok(&arguments);
+        assert!(
+            text.contains(&sound.id) && text.contains("is not valid"),
+            "{text}"
+        );
+    }
+    rig.ok(&["clean", "--dry-run"]);
 }
 
 fn perforce_a_queue_of_a_team_reports_its_changelist() {

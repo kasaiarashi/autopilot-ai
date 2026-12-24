@@ -14,6 +14,7 @@ pub mod transcript;
 
 use crate::agents;
 use crate::cleanup;
+use crate::git;
 use crate::links;
 use crate::notify::Level;
 use crate::store::ReviewGate;
@@ -118,6 +119,11 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
             job.workdir.display()
         );
     }
+    // What the worker before this one had counted of the job's limits. Older ones say nothing.
+    let carried: Handoff = store::read_json(&dir.handoff_file())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     remove_if_present(&dir.handoff_file())?;
     check_patterns(&job, &config)?;
     // The same for a worker that the user runs from inside a worktree. A missing project folder is
@@ -151,11 +157,12 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         shared,
         state,
         started: Instant::now(),
-        sessions: 0,
-        review_rounds: 0,
-        no_progress: 0,
+        carried_seconds: carried.seconds,
+        sessions: carried.sessions,
+        review_rounds: carried.review_rounds,
+        no_progress: carried.no_progress,
         backoff: HashMap::new(),
-        decided: HashMap::new(),
+        decided: carried.decided,
         restart: None,
         retry_at: HashMap::new(),
         hook_outage: None,
@@ -232,7 +239,9 @@ struct Worker {
     state: JobState,
     started: Instant,
     previous_run_seconds: u64,
-    // The limits count from this start, so that a job can be started again after it hit one.
+    // The limits count from this start, so that a job can be started again after it hit one. A worker
+    // that took over from an older program counts on from where that one was.
+    carried_seconds: u64,
     sessions: u32,
     review_rounds: u32,
     no_progress: u32,
@@ -261,6 +270,17 @@ struct Worker {
     woken: HashSet<String>,
     /// When the worker last looked whether another queue works with this one.
     links_looked: Option<Instant>,
+}
+
+/// What one worker hands to the next, beside the job's files.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Handoff {
+    seconds: u64,
+    sessions: u32,
+    review_rounds: u32,
+    no_progress: u32,
+    decided: HashMap<String, u32>,
 }
 
 /// How often a blocked task goes to another model before it is left to the user.
@@ -349,7 +369,16 @@ impl Worker {
             program.display()
         ));
         self.save_state()?;
-        store::write_atomic(&shared.dir.handoff_file(), "handoff\n")?;
+        store::write_json(
+            &shared.dir.handoff_file(),
+            &Handoff {
+                seconds: self.counted_seconds(),
+                sessions: self.sessions,
+                review_rounds: self.review_rounds,
+                no_progress: self.no_progress,
+                decided: self.decided.clone(),
+            },
+        )?;
         // The new worker waits for the locks that this one drops when it returns.
         if let Err(error) = detach::start(program, &["run", &shared.job.id], shared.job.project()) {
             remove_if_present(&shared.dir.handoff_file())?;
@@ -359,6 +388,11 @@ impl Worker {
         Ok(self.state.status)
     }
 
+    /// How long this run of the job has gone on, over every handover.
+    fn counted_seconds(&self) -> u64 {
+        self.carried_seconds + self.started.elapsed().as_secs()
+    }
+
     fn limit_reached(&self) -> Option<String> {
         let limits = &self.shared.job.limits;
         if self.sessions >= limits.max_sessions {
@@ -366,7 +400,7 @@ impl Worker {
                 "reached the limit of {} sessions",
                 limits.max_sessions
             ))
-        } else if self.started.elapsed().as_secs_f64() >= limits.max_hours * 3600.0 {
+        } else if self.counted_seconds() as f64 >= limits.max_hours * 3600.0 {
             Some(format!("reached the limit of {} hours", limits.max_hours))
         } else {
             None
@@ -683,6 +717,9 @@ impl Worker {
         if shared.stop_requested() || self.delivery.next_try.is_some_and(|at| at > Instant::now()) {
             return Ok(());
         }
+        if shared.job.board.is_some() {
+            return self.deliver_to_trunk_again();
+        }
         let mut first: Option<(u64, Task)> = None;
         for task in shared.dir.queue().tasks()? {
             if task.status != Status::Delivering {
@@ -706,7 +743,44 @@ impl Worker {
         };
         let mut outcome = Outcome::default();
         shared.settle(&task, &place, result, &mut outcome)?;
-        if outcome.deferred {
+        self.after_delivery(outcome.deferred)
+    }
+
+    /// The git side of `deliver_waiting`: a committed task whose trunk could not be reached.
+    fn deliver_to_trunk_again(&mut self) -> Result<()> {
+        let shared = self.shared.clone();
+        let tasks = shared.dir.queue().tasks()?;
+        let Some(task) = tasks.iter().find(|t| t.status == Status::Delivering) else {
+            self.delivery = DeliveryRetry::default();
+            return Ok(());
+        };
+        let number = self.state.sessions;
+        let folder = match self.state.lanes.contains_key(&task.lane) {
+            true => lanes::folder(&shared, &mut self.state, &task.lane, number)?.0,
+            false => shared.job.workdir.clone(),
+        };
+        // Files of a task that is still in work are in the way of a rebase: its session comes first.
+        if tasks
+            .iter()
+            .any(|t| t.status == Status::Active && t.lane == task.lane)
+            && git::is_dirty(&folder)?
+        {
+            return Ok(());
+        }
+        let place = Place {
+            number: self.state.sessions,
+            lane: task.lane.clone(),
+            folder,
+        };
+        let mut outcome = Outcome::default();
+        shared.retry_trunk(task, &place, &mut outcome)?;
+        self.after_delivery(outcome.deferred)
+    }
+
+    /// Sets when a delivery that still waits is tried next.
+    fn after_delivery(&mut self, deferred: bool) -> Result<()> {
+        let shared = self.shared.clone();
+        if deferred {
             let timing = &shared.config.worker;
             let delay = match self.delivery.delay_seconds {
                 0 => timing.backoff_start_seconds,

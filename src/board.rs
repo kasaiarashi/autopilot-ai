@@ -33,6 +33,9 @@ const PUSH_TRIES: u32 = 8;
 pub struct Link {
     pub remote: String,
     pub trunk: String,
+    /// The developer whose claims the job works on. The worker's own environment may name another.
+    #[serde(default)]
+    pub who: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,10 +244,12 @@ impl Board {
     /// nobody else can hand out work.
     pub fn open_for(&self, who: &str, at: DateTime<Utc>) -> Vec<&Item> {
         let who = normal(who);
+        // A cancelled task is not waited for, as in a local queue.
         let done = |id: &String| {
-            self.items
-                .iter()
-                .any(|item| item.id.eq_ignore_ascii_case(id) && item.state == State::Done)
+            self.items.iter().any(|item| {
+                item.id.eq_ignore_ascii_case(id)
+                    && matches!(item.state, State::Done | State::Cancelled)
+            })
         };
         let mut found: Vec<&Item> = self
             .items
@@ -533,6 +538,13 @@ fn write_board(folder: &Path, board: &Board) -> Result<()> {
     text.push('\n');
     std::fs::write(folder.join(FILE), text)?;
     Ok(())
+}
+
+/// Does `who` still hold this task? A task that is not on the board, such as a local fix, is theirs.
+pub fn still_holds(board: &Board, id: &str, who: &str) -> bool {
+    board.get(id).map_or(true, |item| {
+        item.claimed_by == normal(who) && matches!(item.state, State::Claimed | State::Blocked)
+    })
 }
 
 /// Brings the worktree up to date with trunk: fetch, then rebase. A rebase that conflicts is undone and a
@@ -832,6 +844,7 @@ mod tests {
         let link = Link {
             remote: "origin".into(),
             trunk: "main".into(),
+            who: String::new(),
         };
 
         // Trunk moves; a separate file rebases cleanly and pushes.
@@ -894,5 +907,31 @@ mod tests {
                 .trim(),
             "both"
         );
+    }
+
+    #[test]
+    fn a_cancelled_task_blocks_nothing_and_a_lost_claim_is_seen() {
+        let mut board = board();
+        let at = Utc::now();
+        let mut second = new("second", "any");
+        second.depends_on = vec!["B1".into()];
+        board
+            .assign(LEAD, &[new("first", "any"), second], at)
+            .unwrap();
+        board.cancel(LEAD, "B1").unwrap();
+        let free: Vec<&str> = board
+            .open_for(LEAD, at)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(free, ["B2"]);
+        board.claim("B2", LEAD, at).unwrap();
+        assert!(still_holds(&board, "B2", "Lead@example.com"));
+        assert!(
+            still_holds(&board, "T9", LEAD),
+            "a local fix is nobody else's"
+        );
+        board.release(LEAD, "B2", None).unwrap();
+        assert!(!still_holds(&board, "B2", LEAD));
     }
 }

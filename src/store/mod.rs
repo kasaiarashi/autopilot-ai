@@ -23,7 +23,10 @@ pub use policy::{
     BeforeSubmit, PerforcePolicy, Policy, PolicyHooks, ReviewGate, require_trust, trust,
 };
 pub use project::{DATA_FOLDER, Project};
-pub use queue::{Kind, Moved, NewTask, Place, Queue, Status, Task, is_waiting, lane_name, ready};
+pub use queue::{
+    Kind, Link, Met, Moved, NewTask, Place, Queue, Status, Task, is_waiting, lane_name, ready,
+    settled, waits_on_link,
+};
 
 use anyhow::{Context, Result, bail};
 use fs4::FileExt;
@@ -155,6 +158,11 @@ impl Home {
         Ok(gone)
     }
 
+    /// Is this id on the list of jobs, whether or not the job can be read now?
+    pub fn has_job(&self, id: &str) -> Result<bool> {
+        Ok(self.registry()?.contains_key(id))
+    }
+
     /// Opens a job that was created on this machine.
     pub fn open_job(&self, id: &str) -> Result<JobDir> {
         let found = self
@@ -267,13 +275,28 @@ impl JobDir {
         Queue::new(self.tasks_file())
     }
 
-    /// True when a worker process holds the lock of this job.
+    /// True when a worker process holds the lock of this job. Cleanup holds it too, for a moment, and
+    /// writes no process id.
     pub fn is_running(&self) -> bool {
         match try_lock(&self.worker_lock()) {
             Ok(Some(_guard)) => false,
-            Ok(None) => true,
+            Ok(None) => self.pid_file().exists(),
             Err(_) => false,
         }
+    }
+
+    /// The version of the program that runs the job, written when its worker starts.
+    pub fn version_file(&self) -> PathBuf {
+        self.root.join("worker.version")
+    }
+
+    /// Reads, changes and writes `job.json` under a lock.
+    pub fn change_job<T>(&self, change: impl FnOnce(&mut Job) -> Result<T>) -> Result<T> {
+        let _guard = lock(&self.root.join("job.lock"))?;
+        let mut job = self.load_job()?;
+        let value = change(&mut job)?;
+        write_json(&self.job_file(), &job)?;
+        Ok(value)
     }
 }
 
@@ -305,6 +328,23 @@ pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
         Err(fs4::TryLockError::Error(error)) => Err(error.into()),
     }
 }
+
+/// Takes the lock, waiting a while for a holder that is about to let go. `None`: it did not.
+pub fn try_lock_for(path: &Path, patience: Duration) -> Result<Option<Lock>> {
+    let started = Instant::now();
+    loop {
+        if let Some(lock) = try_lock(path)? {
+            return Ok(Some(lock));
+        }
+        if started.elapsed() > patience {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// How long to wait for a lock that an ending worker, cleanup or a status command holds.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Takes the lock, waiting for other holders.
 pub fn lock(path: &Path) -> Result<Lock> {

@@ -4,7 +4,7 @@ use super::{current_directory, refuse_inside_session, start};
 use crate::board::{self, ANYONE, Board, Hub, Item, Link, NewItem, State};
 use crate::git;
 use crate::say;
-use crate::store::{self, Home, JobDir, NewTask, Status};
+use crate::store::{self, Home, JobDir, JobStatus, NewTask, Status};
 use crate::ui::{self, BOLD, DIM, paint};
 use crate::who;
 use crate::worker::detach;
@@ -327,8 +327,16 @@ fn ensure_job(home: &Home, repo: &Path, link: &Link) -> Result<JobDir> {
     if let Some((dir, _)) = existing {
         return Ok(dir);
     }
+    // Job ids are shared by all projects of this computer.
+    let id = (1..)
+        .map(|number| match number {
+            1 => JOB.to_string(),
+            _ => format!("{JOB}-{number}"),
+        })
+        .find(|id| !home.has_job(id).unwrap_or(false))
+        .expect("an unused id exists");
     let plan = serde_json::json!({
-        "id": JOB,
+        "id": id,
         "title": "Tasks from the team board",
         "goal": "Do the tasks that the team's lead assigned to this developer's autopilot, one by one.",
         "acceptance": "Each task is done as its own text says, and its verify command passes.",
@@ -364,10 +372,18 @@ fn ensure_job(home: &Home, repo: &Path, link: &Link) -> Result<JobDir> {
     let _ = std::fs::remove_file(&file);
     let dir = dir?;
     // The job's branch must begin at trunk, not at what the developer has checked out.
-    let job = dir.load_job()?;
-    let tree = job.worktree.as_ref().context("the job has no worktree")?;
-    git::run(&tree.root, &["fetch", "-q", &link.remote, &link.trunk])?;
-    git::run(&tree.root, &["reset", "-q", "--hard", "FETCH_HEAD"])?;
+    let at_trunk = || -> Result<()> {
+        let job = dir.load_job()?;
+        let tree = job.worktree.as_ref().context("the job has no worktree")?;
+        git::run(&tree.root, &["fetch", "-q", &link.remote, &link.trunk])?;
+        git::run(&tree.root, &["reset", "-q", "--hard", "FETCH_HEAD"])?;
+        Ok(())
+    };
+    if let Err(error) = at_trunk() {
+        // A job with a wrong start must not stay: it would be used again.
+        let _ = crate::cleanup::remove_job(home, &dir, true);
+        return Err(error);
+    }
     Ok(dir)
 }
 
@@ -386,8 +402,14 @@ fn work(
     let link = Link {
         remote: remote.to_string(),
         trunk: board.trunk.clone(),
+        who: me.clone(),
     };
     let dir = ensure_job(home, &repo, &link)?;
+    // A job of an older version, or of another identity.
+    dir.change_job(|job| {
+        job.board = Some(link.clone());
+        Ok(())
+    })?;
     if background {
         let exe = std::env::current_exe()?;
         let slots = slots.to_string();
@@ -425,6 +447,7 @@ fn work(
         }
         if !dir.is_running()
             && has_work(&dir)?
+            && !held_back(&dir)?
             && let Err(error) = start(home, &dir)
         {
             say!(
@@ -462,6 +485,14 @@ fn live(status: Status) -> bool {
     )
 }
 
+/// Did the user pause or stop the job? Then the board worker leaves it so.
+fn held_back(dir: &JobDir) -> Result<bool> {
+    Ok(matches!(
+        dir.load_state()?.status,
+        JobStatus::Paused | JobStatus::Stopped
+    ))
+}
+
 fn has_work(dir: &JobDir) -> Result<bool> {
     Ok(dir.queue().tasks()?.iter().any(|task| live(task.status)))
 }
@@ -487,8 +518,12 @@ fn tick(hub: &Hub, dir: &JobDir, me: &str, slots: usize) -> Result<()> {
             };
             let mine = item.claimed_by == me;
             let item_state = item.state;
+            // A task that the lead cancelled or finished is left as it is.
+            let held = mine && matches!(item_state, State::Claimed | State::Blocked);
             match task.status {
-                Status::Done if mine => {
+                // Done for the board only when its check and fix tasks are done too: what waits for it
+                // on other computers must not start before.
+                Status::Done if held && store::settled(&local, &task.id) == Some(true) => {
                     let commit = commit_of(&task.result);
                     board.finish(
                         &task.id,
@@ -498,7 +533,8 @@ fn tick(hub: &Hub, dir: &JobDir, me: &str, slots: usize) -> Result<()> {
                         &first_line(&task.result),
                     )?;
                 }
-                Status::Blocked if mine => {
+                Status::Done if held => beating.push(task.id.clone()),
+                Status::Blocked if held => {
                     board.finish(&task.id, me, State::Blocked, "", &task.result)?;
                 }
                 status if live(status) => {

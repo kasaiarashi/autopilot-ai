@@ -6,7 +6,7 @@ use super::{current_project, refuse_inside_session};
 use crate::bot::{self, Sender};
 use crate::say;
 use crate::store::{
-    BOT_VARIABLES, Bot, BotChoice, BotKind, Config, Home, NO_BOT, SetupRecord, Storage,
+    self, BOT_VARIABLES, Bot, BotChoice, BotKind, Config, Home, NO_BOT, SetupRecord, Storage,
 };
 use crate::{teams_app, ui};
 use anyhow::{Context, Result, bail};
@@ -230,6 +230,7 @@ fn confirm() -> Result<bool> {
 
 /// Sets the bot and the choice for the project, and notes what the user said about this file.
 fn apply(home: &Home, prepared: &Prepared, approved: bool) -> Result<()> {
+    let _guard = store::lock(&home.root().join("config.lock"))?;
     let mut config = Config::load(home)?;
     if approved {
         config
@@ -645,6 +646,7 @@ fn add(home: &Home, args: AddArgs) -> Result<()> {
         None
     };
     let (name, new) = built(args, secret, key)?;
+    let _guard = store::lock(&home.root().join("config.lock"))?;
     let mut config = Config::load(home)?;
     let replaced = config.bots.list.insert(name.clone(), new).is_some();
     config.save(home)?;
@@ -722,7 +724,7 @@ fn choose(
     in_project: bool,
     storage: StorageArgs,
 ) -> Result<()> {
-    let mut config = Config::load(home)?;
+    let config = Config::load(home)?;
     // Checked before the question for the key.
     let wants_storage = storage.clone().built(None)?.is_some();
     if wants_storage
@@ -775,6 +777,9 @@ fn choose(
         channel,
         storage: storage.built(key)?,
     };
+    // Read again: the questions above can take long, and another command may have changed the file.
+    let _guard = store::lock(&home.root().join("config.lock"))?;
+    let mut config = Config::load(home)?;
     let scope = if in_project {
         let folder = current_project(home)?.folder().to_path_buf();
         config.bots.set_folder(&folder, Some(choice));
@@ -824,6 +829,7 @@ pub(super) fn run(home: &Home, command: BotCommand) -> Result<()> {
             storage,
         } => choose(home, name, channel, project, *storage),
         BotCommand::Unset { project } => {
+            let _guard = store::lock(&home.root().join("config.lock"))?;
             let mut config = Config::load(home)?;
             if project {
                 let folder = current_project(home)?.folder().to_path_buf();
@@ -836,6 +842,7 @@ pub(super) fn run(home: &Home, command: BotCommand) -> Result<()> {
             Ok(())
         }
         BotCommand::Remove { name } => {
+            let _guard = store::lock(&home.root().join("config.lock"))?;
             let mut config = Config::load(home)?;
             // A project whose choice just went away would send its notes to the default bot.
             let users = config.bots.users(&name);

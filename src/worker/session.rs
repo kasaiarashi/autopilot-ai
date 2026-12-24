@@ -567,9 +567,37 @@ impl Shared {
         ))
     }
 
+    /// Why this computer may not deliver the task: the team board gave it to someone else meanwhile.
+    /// A board that cannot be read says nothing.
+    pub(super) fn taken_back(&self, task: &Task) -> Result<Option<String>> {
+        let Some(link) = &self.job.board else {
+            return Ok(None);
+        };
+        if link.who.is_empty() {
+            return Ok(None);
+        }
+        let read = board::Hub::open(&self.home, self.job.project(), &link.remote, &link.who)
+            .and_then(|hub| hub.read());
+        Ok(read
+            .ok()
+            .filter(|read| !board::still_holds(read, &task.id, &link.who))
+            .map(|_| {
+                "The board no longer gives this task to you: it is not delivered.".to_string()
+            }))
+    }
+
     /// What follows a task that passed its checks: the commit in a job worktree, then the hook.
     /// Returns false when the commit failed, which counts as a failed attempt.
     fn accept(&self, task: &Task, place: &Place) -> Result<bool> {
+        if let Some(why) = self.taken_back(task)? {
+            self.dir.queue().update(&task.id, |t| {
+                t.status = Status::Blocked;
+                t.result = why.clone();
+                Ok(())
+            })?;
+            self.log(&format!("task {}: {why}", task.id));
+            return Ok(false);
+        }
         if self.job.worktree.is_some() {
             let committed = {
                 let _guard = self.git.lock();

@@ -351,7 +351,7 @@ pub fn sweep(home: &Home, dry_run: bool) -> Result<Vec<String>> {
 /// Deletes one job, with its worktrees. Without `force`, uncommitted work in a worktree stops it.
 pub fn remove_job(home: &Home, dir: &JobDir, force: bool) -> Result<Vec<String>> {
     let job = dir.load_job()?;
-    let Some(guard) = store::try_lock(&dir.worker_lock())? else {
+    let Some(guard) = store::try_lock_for(&dir.worker_lock(), store::LOCK_PATIENCE)? else {
         bail!("a worker runs job {} (stop it first)", job.id);
     };
     let state = dir.load_state()?;

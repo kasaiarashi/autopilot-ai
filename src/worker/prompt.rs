@@ -15,6 +15,7 @@ const LEAD: &str = include_str!("../../templates/lead.md");
 const LINK: &str = include_str!("../../templates/link.md");
 const P4_COMMON: &str = include_str!("../../templates/p4-common.md");
 const P4_REPORT: &str = include_str!("../../templates/p4-report.md");
+const P4_OFFLINE: &str = include_str!("../../templates/p4-offline.md");
 /// How many tasks of each kind a session sees. A prompt must not grow with a long queue.
 const DONE_SHOWN: usize = 10;
 const BLOCKED_SHOWN: usize = 10;
@@ -35,6 +36,8 @@ pub struct Session<'a> {
     pub p4_baseline: &'a Path,
     /// The changelist of the task.
     pub p4_changelist: Option<u32>,
+    /// Perforce cannot be asked: there is no changelist yet.
+    pub p4_offline: bool,
     /// Where the session writes the description of that changelist.
     pub p4_description: &'a Path,
     pub policy: &'a Policy,
@@ -218,8 +221,12 @@ pub fn build(session: &Session) -> String {
             "\n## Perforce\nThis project is in Perforce. This session changes no files, so make no changelist, and report with `--no-changes`.\n",
         ),
         (_, Some(_)) => {
-            text.push_str(&fill(P4_COMMON));
-            text.push_str(&fill(P4_REPORT));
+            if session.p4_offline {
+                text.push_str(&fill(P4_OFFLINE));
+            } else {
+                text.push_str(&fill(P4_COMMON));
+                text.push_str(&fill(P4_REPORT));
+            }
         }
     }
 

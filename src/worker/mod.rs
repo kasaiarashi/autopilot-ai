@@ -9,6 +9,7 @@ pub mod limit;
 pub mod priority;
 pub mod process;
 mod prompt;
+pub mod reconnect;
 mod session;
 pub mod transcript;
 
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 
 /// How long an account without credit is left alone when another agent can take over.
 const NO_CREDIT_HOURS: i64 = 24;
+/// The longest wait before Perforce is asked again.
+const PERFORCE_RETRY_SECONDS: u64 = 60;
 
 /// Why the job ended.
 struct Finish {
@@ -720,13 +723,34 @@ impl Worker {
         if shared.job.board.is_some() {
             return self.deliver_to_trunk_again();
         }
+        if shared.job.perforce != crate::store::Delivery::Off
+            && self.state.running.is_empty()
+            && reconnect::pending(&shared)?
+        {
+            let place = lanes::main_place(&shared.job, self.state.sessions);
+            let ready = crate::perforce::submit::server(shared.at(&place))?
+                == crate::perforce::submit::Server::Ready;
+            if ready && let Err(error) = reconnect::run(&shared, &place) {
+                shared.log(&format!(
+                    "the offline work is not in a changelist yet: {error:#}"
+                ));
+            }
+        }
         let mut first: Option<(u64, Task)> = None;
-        for task in shared.dir.queue().tasks()? {
-            if task.status != Status::Delivering {
+        let tasks = shared.dir.queue().tasks()?;
+        for task in tasks.iter().filter(|t| t.status == Status::Delivering) {
+            let file = deliver::journal_file(&shared, &task.id);
+            let journal = crate::perforce::check::Journal::load(&file)?;
+            // It goes with the task that holds its files.
+            let waits = tasks.iter().any(|other| {
+                other.id == journal.joined
+                    && !matches!(other.status, Status::Done | Status::Blocked)
+            });
+            if waits {
                 continue;
             }
-            let file = deliver::journal_file(&shared, &task.id);
-            let place = crate::perforce::check::Journal::load(&file)?.queued;
+            let task = task.clone();
+            let place = journal.queued;
             if first.as_ref().is_none_or(|(found, _)| place < *found) {
                 first = Some((place, task));
             }
@@ -785,6 +809,11 @@ impl Worker {
             let delay = match self.delivery.delay_seconds {
                 0 => timing.backoff_start_seconds,
                 previous => (previous * 2).min(timing.backoff_max_seconds),
+            };
+            // Asking Perforce costs little, and work goes on soon after a login.
+            let delay = match shared.job.perforce {
+                crate::store::Delivery::Off => delay,
+                _ => delay.min(PERFORCE_RETRY_SECONDS),
             };
             self.delivery.delay_seconds = delay;
             self.delivery.next_try = Some(Instant::now() + Duration::from_secs(delay));
@@ -1046,6 +1075,10 @@ impl Worker {
                 let delay = previous.map_or(timing.backoff_start_seconds, |outage| {
                     (outage.delay_seconds * 2).min(timing.backoff_max_seconds)
                 });
+                let delay = match shared.job.perforce {
+                    crate::store::Delivery::Off => delay,
+                    _ => delay.min(PERFORCE_RETRY_SECONDS),
+                };
                 (delay, now + Duration::from_secs(delay))
             }
         };

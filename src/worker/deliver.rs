@@ -3,11 +3,14 @@
 
 use super::process::End;
 use super::session::{Place, Shared};
+use crate::notify::Level;
 use crate::perforce::check::{self, Journal, Scan};
+use crate::perforce::offline;
 use crate::perforce::submit::{self as p4, At, Server, Submit};
 use crate::perforce::{self, open};
 use crate::store::{self, Delivery, Status, Task};
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -63,20 +66,90 @@ pub fn unopened(shared: &Shared, place: &Place) -> Result<check::Changes> {
 
 /// What a session of a task is given.
 pub struct Prepared {
+    /// 0 while the server cannot be asked: there is no changelist yet.
     pub change: u32,
+    /// The session starts without the server.
+    pub offline: bool,
+    pub since: u64,
     /// The open files before the session: they are others'.
     pub opened_before: Vec<String>,
     pub journal: PathBuf,
 }
 
-/// Makes the task's changelist and notes what differs already. An error means that the session must not
-/// start now: the server does not answer, or needs a login.
-pub fn prepare(shared: &Shared, place: &Place, task: &Task) -> Result<Prepared> {
-    match p4::server(at(shared, place))? {
-        Server::Ready => {}
-        Server::Offline(why) => bail!("the Perforce server does not answer: {why}"),
-        Server::Login(why) => bail!("Perforce needs a login (`p4 login`): {why}"),
+pub fn offline_allowed(shared: &Shared) -> bool {
+    shared.config.perforce_offline.unwrap_or(true)
+}
+
+/// Tells the user once that work goes on without the server.
+fn note_offline(shared: &Shared, why: &str) {
+    let notice = shared.dir.root().join("p4-offline");
+    if notice.exists() {
+        return;
     }
+    if let Err(error) = std::fs::write(&notice, why) {
+        shared.log(&format!("cannot write {}: {error}", notice.display()));
+    }
+    shared.log(&format!("Perforce is offline, work goes on: {why}"));
+    shared.notify(
+        Level::Warning,
+        "Perforce is offline, work goes on",
+        vec![
+            why.to_string(),
+            "Finished tasks go into changelists and are delivered when it is back.".to_string(),
+        ],
+    );
+}
+
+/// Starts a session without the server: what it writes is kept until there is a changelist.
+fn prepare_offline(shared: &Shared, task: &Task, why: &str) -> Result<Prepared> {
+    let path = journal_file(shared, &task.id);
+    let since = offline::now();
+    offline::begin(&path, since)?;
+    shared.dir.queue().update(&task.id, |t| {
+        t.offline = true;
+        Ok(())
+    })?;
+    note_offline(shared, why);
+    Ok(Prepared {
+        change: 0,
+        offline: true,
+        since,
+        opened_before: Vec::new(),
+        journal: path,
+    })
+}
+
+/// Notes which files hold open or unopened changes now: a session without the server leaves them alone.
+fn note_theirs(
+    shared: &Shared,
+    place: &Place,
+    path: &Path,
+    changes: &check::Changes,
+) -> Result<()> {
+    let mut theirs: BTreeSet<String> = perforce::opened_locally(&place.folder, &shared.job.temp)?
+        .iter()
+        .map(|file| store::normalized(file))
+        .collect();
+    theirs.extend(changes.values().map(|c| store::normalized(&c.file)));
+    store::write_json(&offline::theirs_file(path), &theirs)
+}
+
+/// Makes the task's changelist and notes what differs already. An error means that the session must not
+/// start now.
+pub fn prepare(shared: &Shared, place: &Place, task: &Task) -> Result<Prepared> {
+    let why = match p4::server(at(shared, place))? {
+        Server::Ready => None,
+        Server::Offline(why) => Some(format!("the Perforce server does not answer: {why}")),
+        Server::Login(why) => Some(format!("Perforce needs a login (`p4 login`): {why}")),
+    };
+    if let Some(why) = why {
+        if offline_allowed(shared) {
+            return prepare_offline(shared, task, &why);
+        }
+        bail!(why);
+    }
+    // First what was written without the server: else it would pass for the user's now.
+    super::reconnect::run(shared, place)?;
     let path = journal_file(shared, &task.id);
     let journal = Journal::load(&path)?;
     let opened_before = perforce::opened(&place.folder, &shared.job.temp)?;
@@ -91,6 +164,7 @@ pub fn prepare(shared: &Shared, place: &Place, task: &Task) -> Result<Prepared> 
         perforce::task_changelist(&place.folder, &shared.job.temp, &marker, &task.title)?
     };
     let now = unopened(shared, place)?;
+    note_theirs(shared, place, &path, &now)?;
     Journal::update(&path, |journal| {
         // A worker that died in a session never looked at what it left: look now. What the user changed
         // since is held too, which is the safe side.
@@ -118,6 +192,8 @@ pub fn prepare(shared: &Shared, place: &Place, task: &Task) -> Result<Prepared> 
     }
     Ok(Prepared {
         change,
+        offline: false,
+        since: offline::now(),
         opened_before,
         journal: path,
     })
@@ -131,11 +207,37 @@ pub struct Left {
 
 /// To call after every session of a task, however it ended: finds unopened changes and notes the content
 /// of the changelist.
-pub fn after_session(shared: &Shared, place: &Place, task: &str) -> Result<Left> {
+pub fn after_session(shared: &Shared, place: &Place, task: &str, since: u64) -> Result<Left> {
+    let path = journal_file(shared, task);
+    if Journal::load(&path)?.offline.is_none() {
+        match look(shared, place, task) {
+            Ok(left) => return Ok(left),
+            // The server went away during the session, such as by an expired login.
+            Err(error) => {
+                let lost =
+                    offline_allowed(shared) && p4::server(at(shared, place))? != Server::Ready;
+                if !lost {
+                    return Err(error);
+                }
+                offline::begin(&path, since)?;
+                note_offline(shared, &format!("{error:#}"));
+            }
+        }
+    }
+    offline::end(&path)?;
+    shared.dir.queue().update(task, |t| {
+        t.offline = true;
+        Ok(())
+    })?;
+    Ok(Left { missed: None })
+}
+
+fn look(shared: &Shared, place: &Place, task: &str) -> Result<Left> {
     let path = journal_file(shared, task);
     let now = unopened(shared, place)?;
     let change = Journal::load(&path)?.change;
     let sealed = p4::seal(&p4::holds(at(shared, place), change)?);
+    note_theirs(shared, place, &path, &now)?;
     let found = Journal::update(&path, |journal| {
         let found = check::finish(journal, now);
         journal.sealed = sealed;
@@ -231,11 +333,20 @@ pub fn deliver(shared: &Shared, place: &Place, task: &Task) -> Result<Outcome> {
     if journal.submitted.is_some() {
         return Ok(Outcome::Done);
     }
+    // Its files went into the changelist of a task that shares some of them.
+    if !journal.joined.is_empty() {
+        return joined(shared, task, &journal.joined);
+    }
     let change = journal.change;
-    if change == 0 {
+    if change == 0 && journal.offline.is_none() {
         return Ok(Outcome::Done);
     }
     let place_in_line = queue_delivery(shared, task)?;
+    if journal.offline.is_some() {
+        return Ok(Outcome::Waiting(
+            "Perforce was offline: its files are not in a changelist yet".into(),
+        ));
+    }
     let at = at(shared, place);
     match p4::server(at)? {
         Server::Ready => {}
@@ -284,6 +395,13 @@ pub fn deliver(shared: &Shared, place: &Place, task: &Task) -> Result<Outcome> {
     }
     let description = p4::description_of(&description_file(shared, &task.id))?
         .unwrap_or_else(|| p4::clean_description(&format!("{}\n\n{}", task.title, task.result)));
+    let mut with = String::new();
+    for other in shared.dir.queue().tasks()? {
+        if Journal::load(&journal_file(shared, &other.id))?.joined == task.id {
+            with.push_str(&format!("\n\nAlso {}: {}", other.id, other.title));
+        }
+    }
+    let description = p4::clean_description(&format!("{description}{with}"));
     p4::describe(at, change, &description)?;
     shared.dir.queue().update(&task.id, |t| {
         t.changelist = Some(change);
@@ -373,6 +491,22 @@ pub fn deliver(shared: &Shared, place: &Place, task: &Task) -> Result<Outcome> {
     ))
 }
 
+/// Whether the task that holds this task's files is delivered.
+fn joined(shared: &Shared, task: &Task, leader: &str) -> Result<Outcome> {
+    let other = shared.dir.queue().get(leader)?;
+    if other.status != Status::Done {
+        return Ok(Outcome::Behind {
+            first: leader.to_string(),
+            stuck: matches!(other.status, Status::Blocked | Status::Cancelled),
+        });
+    }
+    shared.dir.queue().update(&task.id, |t| {
+        t.changelist = other.changelist;
+        Ok(())
+    })?;
+    Ok(Outcome::Done)
+}
+
 fn submitted(shared: &Shared, task: &Task, journal: &Path, number: u32) -> Result<Outcome> {
     Journal::update(journal, |j| {
         j.submitting = false;
@@ -436,6 +570,7 @@ fn before_submit(
         change: Some(change),
         since: SystemTime::now(),
         journal: None,
+        offline_allowed: false,
     };
     let before = p4::holds(at, change)?;
     let mut files = Vec::new();
@@ -496,7 +631,29 @@ fn before_submit(
 
 /// The files of the task's changelist.
 fn held(shared: &Shared, place: &Place, task: &str) -> Result<Vec<p4::Opened>> {
-    let change = Journal::load(&journal_file(shared, task))?.change;
+    let journal = Journal::load(&journal_file(shared, task))?;
+    if let Some(offline) = &journal.offline {
+        let mut files: BTreeSet<PathBuf> = journal.seen.clone();
+        files.extend(offline.files.values().map(|kept| kept.file.clone()));
+        return Ok(files
+            .into_iter()
+            .map(|file| {
+                let kept = offline.files.get(&store::normalized(&file));
+                let action = match kept {
+                    _ if !file.exists() => "delete",
+                    Some(kept) if kept.before.is_none() => "add",
+                    _ => "edit",
+                };
+                p4::Opened {
+                    depot: store::normalized(&file),
+                    file,
+                    action: action.to_string(),
+                    stale: false,
+                }
+            })
+            .collect());
+    }
+    let change = journal.change;
     if change == 0 {
         return Ok(Vec::new());
     }
@@ -560,8 +717,23 @@ pub fn fingerprint(shared: &Shared, place: &Place, task: &str) -> Result<String>
 /// The change of a task for its reviewer.
 pub fn difference(shared: &Shared, place: &Place, task: &str) -> Result<Vec<u8>> {
     let mut text = Vec::new();
+    let offline = Journal::load(&journal_file(shared, task))?.offline;
     for file in held(shared, place, task)? {
         text.extend(format!("=== {} {}\n", file.action, file.depot).into_bytes());
+        if let Some(offline) = &offline {
+            // Without the server: the whole file as it was, and as it is.
+            let kept = offline.files.get(&file.depot);
+            let before = kept.and_then(|k| k.before.as_ref());
+            for (sign, content) in [("-", before), ("+", Some(&file.file))] {
+                let content = content
+                    .and_then(|f| std::fs::read(f).ok())
+                    .unwrap_or_default();
+                for line in String::from_utf8_lossy(&content).lines() {
+                    text.extend(format!("{sign}{line}\n").into_bytes());
+                }
+            }
+            continue;
+        }
         match file.action.as_str() {
             "add" | "move/add" | "branch" => {
                 let content = std::fs::read(&file.file).unwrap_or_default();

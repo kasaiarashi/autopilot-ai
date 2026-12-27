@@ -5,6 +5,7 @@
 
 pub mod check;
 pub mod hook;
+pub mod offline;
 pub mod open;
 pub mod submit;
 
@@ -254,6 +255,49 @@ pub fn revert(folder: &Path, scratch: &Path, change: &str, file: &Path) -> Resul
         bail!("p4 revert of {file} failed: {}", answer.errors.trim());
     }
     Ok(())
+}
+
+/// A local path as p4 takes it in a file argument.
+pub fn file_spec(path: &Path) -> String {
+    open::spec(path)
+}
+
+/// Writes one revision of a depot file to `target`.
+pub fn print_to(folder: &Path, scratch: &Path, revision: &str, target: &Path) -> Result<()> {
+    let target = target.to_string_lossy();
+    let answer = p4(folder, scratch, &["print", "-q", "-o", &target, revision])?;
+    if !answer.succeeded {
+        bail!("p4 print of {revision} failed: {}", answer.errors.trim());
+    }
+    Ok(())
+}
+
+/// Moves every file of one changelist into another, and deletes the empty one.
+pub fn move_all(folder: &Path, scratch: &Path, from: u32, to: u32) -> Result<()> {
+    let target = to.to_string();
+    for file in opened_in(folder, scratch, from)? {
+        let answer = p4(folder, scratch, &["reopen", "-c", &target, &file])?;
+        if !answer.succeeded {
+            bail!("p4 reopen of {file} failed: {}", answer.errors.trim());
+        }
+    }
+    delete_if_empty(folder, scratch, from);
+    Ok(())
+}
+
+/// The local paths of every file that is open in this client.
+pub fn opened_locally(folder: &Path, scratch: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let answer = p4(
+        folder,
+        scratch,
+        &["-ztag", "fstat", "-Ro", "-T", "clientFile", "./..."],
+    )?;
+    Ok(answer
+        .output
+        .lines()
+        .filter_map(|line| line.strip_prefix("... clientFile "))
+        .map(|file| file.trim().into())
+        .collect())
 }
 
 /// The depot files that were open before a session, except those of the task's own changelist.

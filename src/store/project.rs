@@ -22,6 +22,8 @@ const CONFIG_TEMPLATE: &str = r#"# Settings of this project for autopilot. They 
 
 # In a Perforce workspace: "submit" (the default), "changelist" (leave it pending) or "off".
 # perforce = "changelist"
+# Sessions go on while the server is down or the login has expired (default true).
+# perforce_offline = false
 # What the check for unopened changes looks at (default ["./..."]), and how long one preview may take.
 # perforce_scopes = ["Source/..."]
 # perforce_check_seconds = 900

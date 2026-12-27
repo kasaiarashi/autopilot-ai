@@ -812,6 +812,7 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
             since: u64::try_from(Local::now().timestamp())?,
             journal: Some(&prepared.journal),
             heartbeat: &shared.dir.logs_dir().join("command.p4-hooks"),
+            offline_allowed: deliver::offline_allowed(shared),
         }
         .environment();
     }
@@ -826,7 +827,7 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
     outcome.reported = true;
     outcome.succeeded = true;
     let missed = match &perforce_task {
-        Some(_) => match deliver::after_session(shared, place, &task.id) {
+        Some(prepared) => match deliver::after_session(shared, place, &task.id, prepared.since) {
             Ok(left) => left.missed,
             Err(error) => Some(format!(
                 "What the command changed could not be checked: {error:#}"
@@ -850,8 +851,10 @@ fn command_task(shared: &Shared, spec: &Spec, outcome: &mut Outcome) -> Result<(
     };
     let Some(reason) = problem else {
         let holds = match &perforce_task {
-            Some(prepared) => !submit::holds(shared.at(place), prepared.change)?.is_empty(),
-            None => false,
+            Some(prepared) if !is_offline(shared, &task.id)? => {
+                !submit::holds(shared.at(place), prepared.change)?.is_empty()
+            }
+            _ => false,
         };
         queue.update(&task.id, |t| {
             t.changelist = perforce_task.as_ref().filter(|_| holds).map(|p| p.change);
@@ -1009,10 +1012,16 @@ fn agent_session(
         match deliver::prepare(shared, place, task) {
             Ok(prepared) => {
                 fs::write(&p4_baseline, prepared.opened_before.join("\n") + "\n")?;
-                shared.log(&format!(
-                    "task {}: its Perforce changelist is {}",
-                    task.id, prepared.change
-                ));
+                shared.log(&match prepared.offline {
+                    true => format!(
+                        "task {}: its changelist is made when Perforce is back",
+                        task.id
+                    ),
+                    false => format!(
+                        "task {}: its Perforce changelist is {}",
+                        task.id, prepared.change
+                    ),
+                });
                 perforce_task = Some(prepared);
             }
             Err(error) => return hold_for_perforce(shared, spec, outcome, &error),
@@ -1036,6 +1045,7 @@ fn agent_session(
             note: &spec.note,
             p4_baseline: &p4_baseline,
             p4_changelist: perforce_task.as_ref().map(|p| p.change),
+            p4_offline: perforce_task.as_ref().is_some_and(|p| p.offline),
             p4_description: &task_id
                 .map(|id| deliver::description_file(shared, id))
                 .unwrap_or_default(),
@@ -1179,8 +1189,8 @@ fn agent_session(
     // After every session, however it ended: what it changed and did not open is noted now, so that it
     // can never pass for the user's.
     let mut missed = None;
-    if let (Some(_), Some(task)) = (&perforce_task, task) {
-        match deliver::after_session(shared, place, &task.id) {
+    if let (Some(prepared), Some(task)) = (&perforce_task, task) {
+        match deliver::after_session(shared, place, &task.id, prepared.since) {
             Ok(left) => missed = left.missed,
             Err(error) => {
                 // Without the check nothing is delivered. The next session of the task looks again.
@@ -1314,6 +1324,7 @@ fn agent_session(
                 .get(id)
                 .is_ok_and(|t| !matches!(t.status, Status::Delivering | Status::Done))
         })
+        && prepared.change != 0
         && perforce::delete_if_empty(&place.folder, &shared.job.temp, prepared.change)
     {
         shared.log(&format!("removed the empty changelist {}", prepared.change));
@@ -1358,6 +1369,10 @@ fn check_report(
     prepared: &Prepared,
     outcome: &mut Outcome,
 ) -> Result<bool> {
+    // Without a changelist there is nothing to compare yet.
+    if is_offline(shared, &task.id)? {
+        return Ok(true);
+    }
     let held = submit::holds(shared.at(place), prepared.change)?;
     let others = perforce::others_files(&prepared.opened_before, prepared.change);
     let foreign: Vec<&str> = held
@@ -1396,6 +1411,12 @@ fn check_report(
     Ok(false)
 }
 
+/// True while the files of the task wait for Perforce.
+fn is_offline(shared: &Shared, task: &str) -> Result<bool> {
+    let journal = crate::perforce::check::Journal::load(&deliver::journal_file(shared, task))?;
+    Ok(journal.offline.is_some())
+}
+
 /// What lets a session of a Perforce job open its files: the variables that `autopilot p4` reads, and
 /// for an agent with hooks, the arguments that install them.
 struct PerforceHooks {
@@ -1424,6 +1445,7 @@ impl PerforceHooks {
             since: u64::try_from(Local::now().timestamp())?,
             journal: task.map(|t| t.journal.as_path()),
             heartbeat,
+            offline_allowed: deliver::offline_allowed(shared),
         }
         .environment();
         let arguments = chosen.agent.hook_arguments(settings);
@@ -1537,7 +1559,15 @@ impl Baselines {
         if shared.job.perforce != Delivery::Off {
             let before = match task {
                 Some(_) => None,
-                None => Some(deliver::unopened(shared, place)?),
+                // Without the server a review has nothing to compare with.
+                None => match deliver::unopened(shared, place) {
+                    Ok(changes) => Some(changes),
+                    Err(error) if deliver::offline_allowed(shared) => {
+                        shared.log(&format!("unopened changes are not looked for: {error:#}"));
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             return Ok(Self::Perforce(before));
         }

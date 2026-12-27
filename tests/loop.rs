@@ -702,8 +702,11 @@ fn fake_agent(arguments: &[String]) -> i32 {
             ]);
         }
         // Works without a server: every file is named to autopilot before it changes.
-        "p4-offline" => {
+        "p4-offline" | "p4-offline-forgets" => {
             assert!(prompt.contains("Perforce is offline"), "{prompt}");
+            if behaviour == "p4-offline-forgets" {
+                fs::write("stray.txt", "made by a tool\n").unwrap();
+            }
             report(&["p4", "edit", "a.txt"]);
             append(&folder.join("a.txt"), &format!("changed by {task}"));
             fs::write(format!("new-{task}.txt"), "new\n").unwrap();
@@ -3271,7 +3274,8 @@ fn perforce_work_goes_on_while_the_server_is_away() {
         "tasks": [{ "title": "a" }, { "title": "b", "depends_on": ["T1"] }]
     }));
     rig.script_for("T1", &["fake p4-offline"]);
-    rig.script_for("T2", &["fake p4-offline"]);
+    // It leaves a file unnamed too, so it has to run again while the first waits to go with it.
+    rig.script_for("T2", &["fake p4-offline-forgets", "fake p4-claims"]);
     rig.script_for("", &["fake complete"]);
     server_away(&base);
     rig.ok(&["start", &job.id]);
@@ -3287,11 +3291,10 @@ fn perforce_work_goes_on_while_the_server_is_away() {
         "{log}"
     );
     let all = tasks(&job);
-    assert!(
-        all.iter()
-            .all(|t| t.status == Status::Done && t.attempts == 0),
-        "{all:?}"
-    );
+    assert!(all.iter().all(|t| t.status == Status::Done), "{all:?}");
+    assert_eq!((all[0].attempts, all[1].attempts), (0, 1), "{log}");
+    assert!(!all[1].last_failure.contains("private.txt"), "{log}");
+    assert_eq!(depot(&rig, "stray.txt"), "made by a tool\n");
     // They share a file, so they share a changelist.
     assert_eq!(all[0].changelist, all[1].changelist);
     let submitted = description(&rig, all[0].changelist.unwrap());

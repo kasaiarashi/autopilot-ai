@@ -533,38 +533,41 @@ impl Shared {
     /// push that lost a race starts again. `Err` is what the next session must fix.
     fn deliver_to_trunk(&self, task: &Task, place: &Place, link: &board::Link) -> Result<Trunk> {
         Ok(match self.try_trunk(task, place, link)? {
-            Ok(sha) => Trunk::Delivered(sha),
             // No session can mend a remote that does not answer: that is no failure of the task.
-            Err(why) if !git::succeeds(&place.folder, &["ls-remote", "-q", &link.remote]) => {
+            Trunk::Failed(why)
+                if !git::succeeds(&place.folder, &["ls-remote", "-q", &link.remote]) =>
+            {
                 Trunk::Unreachable(why)
             }
-            Err(why) => Trunk::Failed(why),
+            other => other,
         })
     }
 
-    fn try_trunk(
-        &self,
-        task: &Task,
-        place: &Place,
-        link: &board::Link,
-    ) -> Result<std::result::Result<String, String>> {
+    fn try_trunk(&self, task: &Task, place: &Place, link: &board::Link) -> Result<Trunk> {
         const TRIES: u32 = 5;
+        let mut refused = false;
         for _ in 0..TRIES {
             let changed = {
                 let _guard = self.git.lock();
                 match board::integrate(&place.folder, link) {
                     Ok(Ok(changed)) => changed,
-                    Ok(Err(conflict)) => return Ok(Err(conflict)),
-                    Err(error) => return Ok(Err(format!("Delivery to trunk failed: {error:#}"))),
+                    Ok(Err(conflict)) => return Ok(Trunk::Failed(conflict)),
+                    // The fetch: asking afterwards whether the remote answers would blame the task
+                    // when it has just come back.
+                    Err(error) => {
+                        return Ok(Trunk::Unreachable(format!(
+                            "Delivery to trunk failed: {error:#}"
+                        )));
+                    }
                 }
             };
             if changed && let Some(verify) = &task.verify {
                 let (end, output) = self.run_shell("verify", verify, place, Some(&task.id))?;
                 if end == End::Interrupted {
-                    return Ok(Err("interrupted".into()));
+                    return Ok(Trunk::Failed("interrupted".into()));
                 }
                 if !end.succeeded() {
-                    return Ok(Err(format!(
+                    return Ok(Trunk::Failed(format!(
                         "Trunk moved, and the verify command `{verify}` fails on the task together with it ({}). Output:
 {output}",
                         end.describe()
@@ -577,16 +580,24 @@ impl Shared {
             };
             match pushed {
                 Ok(board::Pushed::Sha(sha)) => {
-                    return Ok(Ok(sha.chars().take(10).collect()));
+                    return Ok(Trunk::Delivered(sha.chars().take(10).collect()));
                 }
                 Ok(board::Pushed::Raced) => continue,
+                // Once more, with a fresh fetch: a remote that had gone away refuses too.
+                Ok(board::Pushed::Refused(_)) if !refused => refused = true,
                 Ok(board::Pushed::Refused(text)) => {
-                    return Ok(Err(format!("The push to trunk was refused: {text}")));
+                    return Ok(Trunk::Failed(format!(
+                        "The push to trunk was refused: {text}"
+                    )));
                 }
-                Err(error) => return Ok(Err(format!("The push to trunk failed: {error:#}"))),
+                Err(error) => {
+                    return Ok(Trunk::Failed(format!(
+                        "The push to trunk failed: {error:#}"
+                    )));
+                }
             }
         }
-        Ok(Err(
+        Ok(Trunk::Failed(
             "Trunk moved on every try; the push will be tried again.".into(),
         ))
     }

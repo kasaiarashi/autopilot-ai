@@ -253,7 +253,7 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
             offline::copies(&journal_file(shared, &id)).display()
         );
         for member in &group {
-            forget(shared, &member.task.id)?;
+            forget(shared, &member.task.id, false)?;
             shared.block(&member.task.id, &why, "its offline work needs you")?;
         }
         return Ok(());
@@ -314,7 +314,7 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
         std::fs::metadata(file)
             .and_then(|m| m.modified())
             .is_ok_and(|time| {
-                let time = offline::seconds(time);
+                let time = offline::millis(time);
                 windows
                     .iter()
                     .any(|(start, end)| time >= *start && (*end == 0 || time <= *end))
@@ -326,18 +326,23 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
         .collect();
     let holds = p4::holds(at, change)?;
     let sealed = p4::seal(&holds);
+    // The earliest place of the group. A task that has to work again holds none: another delivery could
+    // wait behind it while it depends on that delivery.
     let queued = group
         .iter()
         .map(|m| m.queued)
         .filter(|q| *q != 0)
         .min()
+        .filter(|_| task.status == Status::Delivering && missed.is_empty())
         .unwrap_or(0);
     for (index, member) in group.iter().enumerate() {
         let other = &member.task.id;
         if index == leader {
             continue;
         }
-        forget(shared, other)?;
+        // Its files are on disk and in the leader's changelist: no task need wait for it, least of all
+        // the leader, which may depend on it and still have work to do.
+        forget(shared, other, true)?;
         Journal::update(&journal_file(shared, other), |journal| {
             journal.joined = id.clone();
             journal.change = 0;
@@ -346,7 +351,7 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
             Ok(())
         })?;
     }
-    forget(shared, &id)?;
+    forget(shared, &id, false)?;
     Journal::update(&path, |journal| {
         journal.sealed = sealed;
         journal.queued = queued;
@@ -365,7 +370,7 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
         shared.count_failure(
             &id,
             &format!(
-                "These files changed while Perforce was offline and were not opened, so they would not be delivered:\n{}\nFor each one that your task changed: `autopilot p4 claim --why \"<how you know>\" <local file>`. For each one that it did not change: `autopilot p4 disclaim --why \"<how you know>\" <local file>`. Claim nothing that you are not sure of: it can be the user's work.",
+                "These files changed without being open while Perforce was offline, so they would not be delivered:\n{}\nFor each one that your task changed: `autopilot p4 claim --why \"<how you know>\" <local file>`. For each one that it did not change: `autopilot p4 disclaim --why \"<how you know>\" <local file>`. Claim nothing that you are not sure of: it can be the user's work.",
                 list.join("\n")
             ),
         )?;
@@ -373,14 +378,14 @@ fn reconcile(shared: &Shared, place: &Place, group: Vec<Member>) -> Result<()> {
     Ok(())
 }
 
-/// The task's offline record is dealt with.
-fn forget(shared: &Shared, task: &str) -> Result<()> {
+/// The task's offline record is dealt with. `free`: tasks that depend on it still need not wait for it.
+fn forget(shared: &Shared, task: &str, free: bool) -> Result<()> {
     Journal::update(&journal_file(shared, task), |journal| {
         journal.offline = None;
         Ok(())
     })?;
     shared.dir.queue().update(task, |t| {
-        t.offline = false;
+        t.offline = free;
         Ok(())
     })
 }

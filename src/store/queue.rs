@@ -427,6 +427,7 @@ impl Queue {
         self.update(id, |task| {
             task.status = Status::Open;
             task.changelist = None;
+            task.offline = false;
             task.waits_for.clear();
             task.attempts = 0;
             task.result.clear();

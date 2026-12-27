@@ -19,7 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Offline {
     /// The files that sessions wrote, by their normalized path.
     pub files: BTreeMap<String, Kept>,
-    /// When sessions ran, in seconds since 1970. An end of 0: it runs still.
+    /// When sessions ran, in milliseconds since 1970: a file written just before one is not its work.
+    /// An end of 0: it runs still.
     pub windows: Vec<(u64, u64)>,
 }
 
@@ -38,11 +39,12 @@ pub struct Kept {
 }
 
 pub fn now() -> u64 {
-    seconds(SystemTime::now())
+    millis(SystemTime::now())
 }
 
-pub fn seconds(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+pub fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Starts to keep what a session writes. Nothing changes when the session does so already.
@@ -140,7 +142,7 @@ impl Workspace {
         if super::submit::server(at)? == super::submit::Server::Ready {
             return Err(error);
         }
-        begin(journal, seconds(self.since))?;
+        begin(journal, millis(self.since))?;
         offline()
     }
 
@@ -177,7 +179,7 @@ impl Workspace {
                 )));
             }
             let offline = journal.offline.get_or_insert_default();
-            let since = offline.windows.last().map_or(seconds(self.since), |w| w.0);
+            let since = offline.windows.last().map_or(millis(self.since), |w| w.0);
             let metadata = std::fs::metadata(path).ok();
             if !offline.files.contains_key(&name) {
                 let mut kept = Kept {
@@ -185,7 +187,7 @@ impl Workspace {
                     ..Kept::default()
                 };
                 if let Some(metadata) = &metadata {
-                    kept.recent = seconds(metadata.modified()?) >= since;
+                    kept.recent = millis(metadata.modified()?) >= since;
                     kept.read_only = metadata.permissions().readonly();
                     if !new {
                         let folder = copies(self.journal.as_ref().expect("checked above"));

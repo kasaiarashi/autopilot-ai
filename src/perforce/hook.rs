@@ -17,6 +17,7 @@ const CHANGE: &str = "AUTOPILOT_P4_CHANGE";
 const SINCE: &str = "AUTOPILOT_P4_SINCE";
 const HEARTBEAT: &str = "AUTOPILOT_P4_HEARTBEAT";
 const JOURNAL: &str = "AUTOPILOT_P4_JOURNAL";
+const OFFLINE: &str = "AUTOPILOT_P4_OFFLINE";
 
 /// Far above the time that the p4 commands of one call may take together.
 const TIMEOUT_SECONDS: u64 = 600;
@@ -33,6 +34,8 @@ pub struct Session<'a> {
     pub journal: Option<&'a Path>,
     /// A file that the first hook writes, which shows that the hooks are in use.
     pub heartbeat: &'a Path,
+    /// The session goes on when the server cannot be asked.
+    pub offline_allowed: bool,
 }
 
 impl Session<'_> {
@@ -54,6 +57,7 @@ impl Session<'_> {
                     .unwrap_or_default(),
             ),
             (HEARTBEAT, self.heartbeat.as_os_str().to_os_string()),
+            (OFFLINE, if self.offline_allowed { "1" } else { "" }.into()),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_string(), value))
@@ -81,6 +85,7 @@ pub fn current() -> Result<Workspace> {
         },
         since: UNIX_EPOCH + Duration::from_secs(since),
         journal: journal_file(),
+        offline_allowed: std::env::var(OFFLINE).is_ok_and(|value| value == "1"),
     })
 }
 

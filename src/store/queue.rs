@@ -82,6 +82,10 @@ pub struct Task {
     /// The Perforce changelist that the session reported.
     #[serde(default)]
     pub changelist: Option<u32>,
+    /// Its files were written while Perforce could not be asked, and are in no changelist yet. Tasks
+    /// that depend on it need not wait for that.
+    #[serde(default)]
+    pub offline: bool,
     /// The number of the last session on this task. 0 before the first.
     #[serde(default)]
     pub session: u32,
@@ -575,7 +579,8 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
         }
     }
     let find_task = |id: &String| tasks.iter().find(|t| t.id.eq_ignore_ascii_case(id));
-    let delivering = |id: &String| find_task(id).is_some_and(|t| t.status == Status::Delivering);
+    let delivering =
+        |id: &String| find_task(id).is_some_and(|t| t.status == Status::Delivering && !t.offline);
     // A task that waits for a delivery or for another queue is passed over: the queue goes on without it.
     let passed_over = |task: &Task| {
         waits_on_link(task)
@@ -589,7 +594,8 @@ pub fn ready(tasks: &[Task], unmerged: impl Fn(&str) -> bool) -> Vec<&Task> {
             return true;
         };
         // From another lane, the work counts only after it reached the main lane.
-        matches!(needed.status, Status::Done | Status::Cancelled)
+        (matches!(needed.status, Status::Done | Status::Cancelled)
+            || (needed.status == Status::Delivering && needed.offline))
             && (needed.lane == task.lane
                 || needed.lane.is_empty()
                 || (!unmerged(&needed.lane)
@@ -767,6 +773,7 @@ fn build(existing: &[Task], new: NewTask) -> Result<Task> {
         needs_check: false,
         ran_by: String::new(),
         changelist: None,
+        offline: false,
         session: 0,
         seconds: 0,
         handoff: String::new(),

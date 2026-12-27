@@ -1684,7 +1684,8 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             } else {
                 Status::Done
             };
-            queue.report(&id, status, &result, changelist)?;
+            // 0 stands for the changelist that is made when Perforce is back.
+            queue.report(&id, status, &result, changelist.filter(|n| *n != 0))?;
             say!("{}", ui::ok(format!("Task {id} is reported done.")));
         }
         TaskCommand::Block { id, reason, job } => {
@@ -2083,11 +2084,14 @@ fn p4(command: P4Command) -> Result<()> {
         P4Command::Edit { files } => {
             for file in files {
                 let file = full(&file)?;
-                let answer = match workspace.state(&file)? {
-                    State::Untracked => Ok(Answer::Refused(format!(
-                        "{} is not in Perforce: make it, then run `autopilot p4 add`",
-                        file.display()
-                    ))),
+                // A server that cannot be asked is `before_write`'s matter.
+                let answer = match workspace.state(&file) {
+                    Ok(State::Untracked) if !workspace.is_offline()? => {
+                        Ok(Answer::Refused(format!(
+                            "{} is not in Perforce: make it, then run `autopilot p4 add`",
+                            file.display()
+                        )))
+                    }
                     _ => workspace.before_write(&file),
                 };
                 run(&file, answer)?;

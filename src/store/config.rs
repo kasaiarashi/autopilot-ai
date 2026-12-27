@@ -35,6 +35,10 @@ pub struct Config {
     /// Perforce workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub perforce: Option<Delivery>,
+    /// Sessions of a Perforce job go on while the server does not answer or needs a login, and their
+    /// files go into changelists when it is back. Unset: on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perforce_offline: Option<bool>,
     /// What the check for unopened changes looks at, as `p4` file arguments from the project folder.
     /// Unset: `./...`.
     #[serde(skip_serializing_if = "Vec::is_empty")]

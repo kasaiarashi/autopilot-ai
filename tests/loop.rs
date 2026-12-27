@@ -225,6 +225,18 @@ fn main() {
             perforce_others_files_are_caught,
         ),
         (
+            "perforce_work_goes_on_while_the_server_is_away",
+            perforce_work_goes_on_while_the_server_is_away,
+        ),
+        (
+            "perforce_a_login_lost_in_a_session_stops_nothing",
+            perforce_a_login_lost_in_a_session_stops_nothing,
+        ),
+        (
+            "perforce_offline_work_never_takes_the_users",
+            perforce_offline_work_never_takes_the_users,
+        ),
+        (
             "a_started_worktree_job_cleans_up_and_restarts",
             a_started_worktree_job_cleans_up_and_restarts,
         ),
@@ -689,6 +701,31 @@ fn fake_agent(arguments: &[String]) -> i32 {
                 &number,
             ]);
         }
+        // Works without a server: every file is named to autopilot before it changes.
+        "p4-offline" => {
+            assert!(prompt.contains("Perforce is offline"), "{prompt}");
+            report(&["p4", "edit", "a.txt"]);
+            append(&folder.join("a.txt"), &format!("changed by {task}"));
+            fs::write(format!("new-{task}.txt"), "new\n").unwrap();
+            report(&["p4", "add", &format!("new-{task}.txt")]);
+            report_change(&report, &task, "0");
+        }
+        // The server goes away while the session works, and a tool writes a file without a word.
+        "p4-cut" => {
+            report(&["p4", "edit", "a.txt"]);
+            writable(&folder.join("a.txt"));
+            append(&folder.join("a.txt"), &format!("changed by {task}"));
+            server_away(home.parent().unwrap());
+            report(&["p4", "edit", "lines.txt"]);
+            append(&folder.join("lines.txt"), "eight");
+            fs::write("stray.txt", "made by a tool\n").unwrap();
+            report_change(&report, &task, &given_changelist(&prompt));
+        }
+        "p4-offline-takes" => {
+            report(&["p4", "edit", "lines.txt"]);
+            append(&folder.join("lines.txt"), "eight");
+            report_change(&report, &task, "0");
+        }
         "p4-nothing" => report(&["task", "done", &task, "--result", "nothing", "--no-changes"]),
         "see-env" => {
             assert!(std::env::var("GATE_TEST_BLOCKED").is_err(), "not removed");
@@ -900,6 +937,23 @@ fn someone_submits(base: &Path, environment: &[(&str, String)], name: &str, text
         let output = theirs(&arguments).output().unwrap();
         assert!(output.status.success(), "{arguments:?}: {output:?}");
     }
+}
+
+/// Makes the throwaway server fail every command, as one that is down does.
+fn server_away(base: &Path) {
+    let root = base.join("p4root");
+    wait_until("the server to stop", || {
+        fs::rename(&root, base.join("p4root.away")).is_ok()
+    });
+    fs::write(&root, "not a folder").unwrap();
+}
+
+fn server_back(base: &Path) {
+    let root = base.join("p4root");
+    fs::remove_file(&root).unwrap();
+    wait_until("the server to start", || {
+        fs::rename(base.join("p4root.away"), &root).is_ok()
+    });
 }
 
 /// "**Your changelist is 12.**"
@@ -3203,6 +3257,113 @@ fn perforce_others_changes_are_merged_or_sent_back() {
         task.last_failure
     );
     assert!(depot(&rig, "lines.txt").contains("seven, mine"));
+    the_user_is_untouched(&rig);
+}
+
+fn perforce_work_goes_on_while_the_server_is_away() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    rig.retry_after_a_second();
+    let base = rig.project.parent().unwrap().to_path_buf();
+    // The second task builds on the first and changes the same file.
+    let job = rig.create(serde_json::json!({
+        "tasks": [{ "title": "a" }, { "title": "b", "depends_on": ["T1"] }]
+    }));
+    rig.script_for("T1", &["fake p4-offline"]);
+    rig.script_for("T2", &["fake p4-offline"]);
+    rig.script_for("", &["fake complete"]);
+    server_away(&base);
+    rig.ok(&["start", &job.id]);
+    wait_until("both tasks to be done without the server", || {
+        tasks(&job).iter().all(|t| t.status == Status::Delivering)
+    });
+    server_back(&base);
+    wait_until("the end", || !job.is_running());
+    let log = fs::read_to_string(job.worker_log()).unwrap();
+    assert_eq!(
+        job.load_state().unwrap().status,
+        JobStatus::Completed,
+        "{log}"
+    );
+    let all = tasks(&job);
+    assert!(
+        all.iter()
+            .all(|t| t.status == Status::Done && t.attempts == 0),
+        "{all:?}"
+    );
+    // They share a file, so they share a changelist.
+    assert_eq!(all[0].changelist, all[1].changelist);
+    let submitted = description(&rig, all[0].changelist.unwrap());
+    assert!(submitted.contains("status submitted"), "{submitted}");
+    let a = depot(&rig, "a.txt");
+    assert!(
+        a.contains("changed by T1") && a.contains("changed by T2"),
+        "{a}"
+    );
+    assert_eq!(depot(&rig, "new-T1.txt"), "new\n");
+    assert_eq!(depot(&rig, "new-T2.txt"), "new\n");
+    assert_eq!(rig.p4(&["changes", "-s", "pending"]).trim(), "");
+    the_user_is_untouched(&rig);
+}
+
+fn perforce_a_login_lost_in_a_session_stops_nothing() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    rig.retry_after_a_second();
+    let base = rig.project.parent().unwrap().to_path_buf();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-cut", "fake p4-claims", "fake complete"]);
+    rig.ok(&["start", &job.id]);
+    wait_until("the task to be done without the server", || {
+        tasks(&job)[0].status == Status::Delivering
+    });
+    server_back(&base);
+    wait_until("the end", || !job.is_running());
+    let log = fs::read_to_string(job.worker_log()).unwrap();
+    assert_eq!(
+        job.load_state().unwrap().status,
+        JobStatus::Completed,
+        "{log}"
+    );
+    let task = &tasks(&job)[0];
+    // The file that a tool wrote is claimed by the next session, not lost.
+    assert!(task.last_failure.contains("stray.txt"), "{log}");
+    assert!(depot(&rig, "a.txt").contains("changed by T1"), "{log}");
+    assert!(depot(&rig, "lines.txt").contains("eight"), "{log}");
+    assert_eq!(depot(&rig, "stray.txt"), "made by a tool\n");
+    the_user_is_untouched(&rig);
+}
+
+fn perforce_offline_work_never_takes_the_users() {
+    let Some(rig) = p4_rig() else {
+        return;
+    };
+    rig.retry_after_a_second();
+    let base = rig.project.parent().unwrap().to_path_buf();
+    // The user changed a file and did not open it.
+    let lines = rig.project.join("lines.txt");
+    writable(&lines);
+    fs::write(&lines, format!("{LINES}the user's line\n")).unwrap();
+    let job = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-offline-takes", "fake complete"]);
+    server_away(&base);
+    rig.ok(&["start", &job.id]);
+    wait_until("the task to be done without the server", || {
+        tasks(&job)[0].status == Status::Delivering
+    });
+    server_back(&base);
+    wait_until("the end", || !job.is_running());
+    let task = &tasks(&job)[0];
+    assert_eq!(task.status, Status::Blocked, "{task:?}");
+    assert!(task.result.contains("nobody had opened"), "{}", task.result);
+    assert!(!depot(&rig, "lines.txt").contains("eight"));
+    let kept = fs::read_to_string(&lines).unwrap();
+    assert!(
+        kept.contains("the user's line") && kept.contains("eight"),
+        "{kept}"
+    );
     the_user_is_untouched(&rig);
 }
 

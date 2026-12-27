@@ -55,6 +55,12 @@ pub struct Journal {
     pub submitting: bool,
     /// The changelist as it was submitted.
     pub submitted: Option<u32>,
+    /// What sessions wrote while the server could not be asked, until it is in a changelist.
+    pub offline: Option<super::offline::Offline>,
+    /// The files that sessions of the task opened.
+    pub seen: std::collections::BTreeSet<PathBuf>,
+    /// The task whose changelist holds this task's files too. Empty: its own.
+    pub joined: String,
 }
 
 impl Journal {
@@ -227,6 +233,7 @@ pub fn claim(workspace: &Workspace, journal: &Path, path: &Path, why: &str) -> R
             );
         }
         journal.missed.remove(&depot);
+        journal.seen.insert(change.file.clone());
         journal.decisions.push(format!("claimed {depot}: {why}"));
         Ok(())
     })

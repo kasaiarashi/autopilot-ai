@@ -295,6 +295,25 @@ Set it in the plan, with `job create --perforce changelist`, or with `autopilot 
 - With Claude Code, shell commands that would lose work or fill the default changelist are refused too: a plain or forced `p4 sync`, `p4 clean`, `p4 edit` without the task's changelist, `p4 submit`, `cbt submit` and the like.
 - Review sessions have no changelist, so they can open nothing.
 
+### When the server is down or the login has expired
+
+The queue keeps working. Sessions get no changelist: before a file is written, autopilot keeps its content, and tasks that depend on an offline task start right away. The worker asks Perforce about once a minute. When it answers, it:
+
+1. checks that each file held the synced revision before the task wrote it, and did not change after the task's session;
+2. opens the files in a changelist (tasks that share a file share one changelist);
+3. delivers as usual: sync, merge, `verify` again if needed, submit.
+
+A file that already held changes of yours that were not opened, or that is open in another changelist, blocks its task. Nothing of it is submitted, and the message says where the copy from before is.
+
+Know the limits:
+
+- A file that a script changed without `autopilot p4 edit` is found by time when the server is back, and the task's next session has to claim it. A file deleted that way stays for you to open.
+- A move made offline is delivered as a delete and an add, so its history is not carried over.
+- A review of an offline change sees each file whole, before and after, not a diff.
+- Creating a job still needs the server.
+
+`perforce_offline = false` makes the queue wait for the server instead.
+
 ### Changes that nobody opened
 
 Where files are always writable, a script, build or tool can change one without opening it, and Perforce says nothing. So autopilot runs `p4 reconcile -n` (a preview that changes nothing) before and after each session of a task, and before and after command tasks.

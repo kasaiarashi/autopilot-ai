@@ -19,6 +19,8 @@ pub struct Workspace {
     pub since: SystemTime,
     /// The task's journal, where a refusal because of another changelist is noted.
     pub journal: Option<PathBuf>,
+    /// The session goes on when the server cannot be asked.
+    pub offline_allowed: bool,
 }
 
 /// What Perforce says about a local file.
@@ -73,7 +75,7 @@ impl Workspace {
     }
 
     /// Runs p4 and returns everything it said.
-    pub(super) fn say(&self, arguments: &[&str]) -> Result<(bool, String, String)> {
+    pub(crate) fn say(&self, arguments: &[&str]) -> Result<(bool, String, String)> {
         let answer = p4(&self.folder, &self.scratch, arguments)?;
         Ok((answer.succeeded, answer.output, answer.errors))
     }
@@ -221,6 +223,40 @@ impl Workspace {
     /// To call before a tool writes the file. A file that the server knows is opened now. A new one is
     /// let through, and `after_write` adds it.
     pub fn before_write(&self, path: &Path) -> Result<Answer> {
+        // The temp folder is the session's own, with a server or without.
+        if self.is_scratch(path) {
+            return Ok(Answer::Done);
+        }
+        let answer = self.either(
+            || self.open_before_write(path),
+            || self.keep_before_write(path),
+        )?;
+        self.note_seen(path, &answer)?;
+        Ok(answer)
+    }
+
+    fn is_scratch(&self, path: &Path) -> bool {
+        let folder = format!("{}/", crate::store::normalized(&self.scratch));
+        crate::store::normalized(path).starts_with(&folder)
+            && !path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+    }
+
+    /// Notes a file of the task, so that it is known as its own later, without the server.
+    fn note_seen(&self, path: &Path, answer: &Answer) -> Result<()> {
+        if let (Some(journal), Answer::Done) = (&self.journal, answer)
+            && path.exists()
+        {
+            super::check::Journal::update(journal, |journal| {
+                journal.seen.insert(path.to_path_buf());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn open_before_write(&self, path: &Path) -> Result<Answer> {
         match self.state(path)? {
             State::Outside => Ok(Answer::Done),
             State::Untracked => self.check_new(path),
@@ -312,6 +348,15 @@ impl Workspace {
 
     /// To call after a tool wrote the file: a new file is added to the changelist.
     pub fn after_write(&self, path: &Path) -> Result<Answer> {
+        if self.is_scratch(path) {
+            return Ok(Answer::Done);
+        }
+        let answer = self.either(|| self.open_after_write(path), || Ok(Answer::Done))?;
+        self.note_seen(path, &answer)?;
+        Ok(answer)
+    }
+
+    fn open_after_write(&self, path: &Path) -> Result<Answer> {
         match self.state(path)? {
             State::Outside => Ok(Answer::Done),
             State::Known(known) if known.action.is_some() => {
@@ -333,6 +378,12 @@ impl Workspace {
 
     /// Adds a file that the session made.
     pub fn add(&self, path: &Path) -> Result<Answer> {
+        let answer = self.either(|| self.open_add(path), || self.keep_new(path))?;
+        self.note_seen(path, &answer)?;
+        Ok(answer)
+    }
+
+    fn open_add(&self, path: &Path) -> Result<Answer> {
         if !path.is_file() {
             return Ok(Answer::Refused(format!("{} is not a file", path.display())));
         }
@@ -370,6 +421,10 @@ impl Workspace {
 
     /// Deletes a file, on disk and in the task's changelist.
     pub fn delete(&self, path: &Path) -> Result<Answer> {
+        self.either(|| self.open_delete(path), || self.keep_and_delete(path))
+    }
+
+    fn open_delete(&self, path: &Path) -> Result<Answer> {
         let number = self.number()?;
         let file = spec(path);
         let remove = || {
@@ -408,6 +463,15 @@ impl Workspace {
 
     /// Moves or renames a file, keeping its history.
     pub fn rename(&self, from: &Path, to: &Path) -> Result<Answer> {
+        let answer = self.either(
+            || self.open_rename(from, to),
+            || self.keep_and_move(from, to),
+        )?;
+        self.note_seen(to, &answer)?;
+        Ok(answer)
+    }
+
+    fn open_rename(&self, from: &Path, to: &Path) -> Result<Answer> {
         let number = self.number()?;
         if to.exists() {
             return Ok(Answer::Refused(format!("{} exists already", to.display())));

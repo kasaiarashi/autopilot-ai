@@ -347,6 +347,85 @@ impl Queue {
         })
     }
 
+    /// Changes the id (and optionally the title) of a task that is not running, reported or
+    /// delivering, and updates every reference to it inside this queue. Returns `(old_id, new_id)`.
+    pub fn rename(&self, id: &str, new_id: &str, title: Option<&str>) -> Result<(String, String)> {
+        let new_id = validate_id(new_id)?;
+        let title = match title {
+            Some(title) => {
+                let title = title.trim().to_string();
+                if title.is_empty() {
+                    bail!("the title is empty");
+                }
+                Some(title)
+            }
+            None => None,
+        };
+        self.mutate(|tasks| {
+            let at = position(tasks, id)?;
+            match tasks[at].status {
+                Status::Open | Status::Blocked | Status::Done | Status::Cancelled => {}
+                Status::Active | Status::Reported | Status::Delivering => bail!(
+                    "task '{}' is running or waits to be checked or delivered: it cannot be renamed now",
+                    tasks[at].id
+                ),
+            }
+            if tasks
+                .iter()
+                .enumerate()
+                .any(|(i, t)| i != at && t.id.eq_ignore_ascii_case(&new_id))
+            {
+                bail!("task '{new_id}' exists already");
+            }
+            let old_id = tasks[at].id.clone();
+            tasks[at].id = new_id.clone();
+            if let Some(title) = title {
+                tasks[at].title = title;
+            }
+            tasks[at].updated = now();
+            for task in tasks.iter_mut() {
+                for needed in &mut task.depends_on {
+                    if needed.eq_ignore_ascii_case(&old_id) {
+                        *needed = new_id.clone();
+                    }
+                }
+                for waited in &mut task.waits_for {
+                    if waited.eq_ignore_ascii_case(&old_id) {
+                        *waited = new_id.clone();
+                    }
+                }
+                if task.follows.eq_ignore_ascii_case(&old_id) {
+                    task.follows = new_id.clone();
+                }
+            }
+            Ok((old_id, new_id))
+        })
+    }
+
+    /// Updates links in this queue that point to a renamed task of another job.
+    pub fn rename_links(&self, job: &str, old_id: &str, new_id: &str) -> Result<usize> {
+        self.mutate(|tasks| {
+            let mut changed = 0;
+            for task in tasks.iter_mut() {
+                let mut touched = false;
+                for link in &mut task.after {
+                    if link.job == job && link.task.eq_ignore_ascii_case(old_id) {
+                        link.task = new_id.to_string();
+                        if let Some((prefix, _)) = link.name.rsplit_once(':') {
+                            link.name = format!("{prefix}:{new_id}");
+                        }
+                        touched = true;
+                        changed += 1;
+                    }
+                }
+                if touched {
+                    task.updated = now();
+                }
+            }
+            Ok(changed)
+        })
+    }
+
     /// Adds tasks that have a history already, at the end, in one change: all or none. With `dry_run`
     /// only the checks run.
     pub fn import(&self, new: Vec<(NewTask, Status, String)>, dry_run: bool) -> Result<()> {
@@ -717,6 +796,20 @@ fn circle(needs: &[Vec<usize>]) -> Option<Vec<usize>> {
     (0..needs.len()).find_map(|node| visit(node, needs, &mut seen, &mut Vec::new()))
 }
 
+fn validate_id(id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("a task id cannot be empty");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    {
+        bail!("task id '{id}' may hold only letters, digits, '-', '_' and '.'");
+    }
+    Ok(id.to_string())
+}
+
 fn build(existing: &[Task], new: NewTask) -> Result<Task> {
     let title = new.title.trim().to_string();
     if title.is_empty() {
@@ -729,12 +822,7 @@ fn build(existing: &[Task], new: NewTask) -> Result<Task> {
     let taken = |id: &str| existing.iter().any(|t| t.id.eq_ignore_ascii_case(id));
     let id = match new.id.map(|id| id.trim().to_string()) {
         Some(id) if !id.is_empty() => {
-            if !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-            {
-                bail!("task id '{id}' may hold only letters, digits, '-', '_' and '.'");
-            }
+            let id = validate_id(&id)?;
             if taken(&id) {
                 bail!("task '{id}' exists already");
             }
@@ -1239,5 +1327,120 @@ mod tests {
         assert!(!settled_now(&queue));
         queue.finish(&fix.id, Status::Done, "fixed").unwrap();
         assert!(settled_now(&queue));
+    }
+
+    #[test]
+    fn renaming_a_task_updates_its_id_title_and_references() {
+        let (_dir, queue) = queue();
+        queue.add(named("first")).unwrap();
+        queue
+            .add(NewTask {
+                depends_on: vec!["T1".into()],
+                ..named("second")
+            })
+            .unwrap();
+        queue
+            .add(NewTask {
+                follows: "T1".into(),
+                ..named("fix")
+            })
+            .unwrap();
+        queue
+            .update("T3", |t| {
+                t.waits_for = vec!["T1".into()];
+                Ok(())
+            })
+            .unwrap();
+
+        let (old, new) = queue.rename("t1", "API-1", Some("Build API")).unwrap();
+        assert_eq!((old.as_str(), new.as_str()), ("T1", "API-1"));
+        let api = queue.get("API-1").unwrap();
+        assert_eq!(api.title, "Build API");
+        assert!(queue.get("T1").is_err());
+        assert_eq!(queue.get("T2").unwrap().depends_on, ["API-1"]);
+        assert_eq!(queue.get("T3").unwrap().follows, "API-1");
+        assert_eq!(queue.get("T3").unwrap().waits_for, ["API-1"]);
+
+        // Case-only rename is allowed and updates references.
+        queue.rename("API-1", "api-1", None).unwrap();
+        assert_eq!(queue.get("api-1").unwrap().id, "api-1");
+        assert_eq!(queue.get("T2").unwrap().depends_on, ["api-1"]);
+
+        // Blocked, done and cancelled tasks can be renamed.
+        queue.finish("T2", Status::Blocked, "stuck").unwrap();
+        queue.rename("T2", "BLK-2", None).unwrap();
+        assert_eq!(queue.get("BLK-2").unwrap().status, Status::Blocked);
+        queue.cancel("T3", "skip").unwrap();
+        queue.rename("T3", "CAN-3", None).unwrap();
+        assert_eq!(queue.get("CAN-3").unwrap().status, Status::Cancelled);
+        queue.finish("api-1", Status::Done, "ok").unwrap();
+        queue.rename("api-1", "DONE-1", None).unwrap();
+        assert_eq!(queue.get("DONE-1").unwrap().status, Status::Done);
+
+        // Active, reported and delivering tasks cannot be renamed.
+        queue.add(named("fourth")).unwrap();
+        for status in [Status::Active, Status::Reported, Status::Delivering] {
+            queue
+                .update("T1", |t| {
+                    t.status = status;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(queue.rename("T1", "LIVE-1", None).is_err(), "{status:?}");
+        }
+        queue
+            .update("T1", |t| {
+                t.status = Status::Open;
+                Ok(())
+            })
+            .unwrap();
+
+        // Duplicate, invalid, empty or missing ids/titles are refused.
+        assert!(queue.rename("T1", "done-1", None).is_err());
+        assert!(queue.rename("T1", "bad:id", None).is_err());
+        assert!(queue.rename("T1", "bad id", None).is_err());
+        assert!(queue.rename("T1", "  ", None).is_err());
+        assert!(queue.rename("T1", "OK-1", Some("  ")).is_err());
+        assert!(queue.rename("nope", "OK-1", None).is_err());
+        assert_eq!(queue.get("T1").unwrap().id, "T1");
+    }
+
+    #[test]
+    fn rename_links_updates_only_matching_job_and_task() {
+        let (_dir, queue) = queue();
+        queue
+            .add(NewTask {
+                links: vec![
+                    Link {
+                        name: "art:T1".into(),
+                        job: "job-a".into(),
+                        task: "T1".into(),
+                        met: None,
+                    },
+                    Link {
+                        name: "art:job-a:T1".into(),
+                        job: "job-a".into(),
+                        task: "T1".into(),
+                        met: None,
+                    },
+                    Link {
+                        name: "other:T1".into(),
+                        job: "job-b".into(),
+                        task: "T1".into(),
+                        met: None,
+                    },
+                ],
+                ..named("waiter")
+            })
+            .unwrap();
+        let changed = queue.rename_links("job-a", "T1", "ASSET-1").unwrap();
+        assert_eq!(changed, 2);
+        let task = queue.get("T1").unwrap();
+        assert_eq!(task.after[0].name, "art:ASSET-1");
+        assert_eq!(task.after[0].task, "ASSET-1");
+        assert_eq!(task.after[1].name, "art:job-a:ASSET-1");
+        assert_eq!(task.after[1].task, "ASSET-1");
+        assert_eq!(task.after[2].name, "other:T1");
+        assert_eq!(task.after[2].task, "T1");
     }
 }

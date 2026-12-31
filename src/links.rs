@@ -309,6 +309,28 @@ pub fn refresh(home: &Home, dir: &JobDir) -> Result<Vec<Link>> {
     Ok(waiting)
 }
 
+/// Updates links in every other job that point to a renamed task of `job_id`.
+pub fn rename_task(home: &Home, job_id: &str, old_id: &str, new_id: &str) -> Result<usize> {
+    let mut updated = 0;
+    for (other, _) in home.list_jobs()? {
+        if other.id == job_id {
+            continue;
+        }
+        let Ok(tasks) = other.queue().tasks() else {
+            continue;
+        };
+        let references = tasks.iter().any(|t| {
+            t.after
+                .iter()
+                .any(|link| link.job == job_id && link.task.eq_ignore_ascii_case(old_id))
+        });
+        if references {
+            updated += other.queue().rename_links(job_id, old_id, new_id)?;
+        }
+    }
+    Ok(updated)
+}
+
 /// Does the job wait for another queue, or another queue for it? Such a job takes turns in its folder
 /// and does not keep it while it waits.
 pub fn is_linked(home: &Home, dir: &JobDir) -> Result<bool> {

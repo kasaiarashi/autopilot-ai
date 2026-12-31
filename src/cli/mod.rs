@@ -380,99 +380,18 @@ enum TaskCommand {
     /// List the tasks, all or only some
     List(ListArgs),
     /// Print one task in full
-    Show {
-        id: String,
-        /// Print only this field, as raw text: details, acceptance, result, last_failure, handoff, status,
-        /// kind, agent, model, depends_on, after, waits_for, changelist, minutes, attempts, title, lane
-        #[arg(long, value_name = "NAME", conflicts_with = "json")]
-        field: Option<String>,
-        /// Print the whole task as JSON
-        #[arg(long)]
-        json: bool,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    Show(ShowArgs),
     /// Add a task at the end of the queue, or next to another task
-    Add(AddArgs),
+    Add(Box<AddArgs>),
     /// Move open tasks to stand right before or behind another task. Several tasks keep the order given
-    Move {
-        #[arg(required = true, value_name = "ID")]
-        ids: Vec<String>,
-        /// Stand right before this task
-        #[arg(
-            long,
-            value_name = "ID",
-            conflicts_with = "after",
-            required_unless_present = "after"
-        )]
-        before: Option<String>,
-        /// Stand right behind this task
-        #[arg(long, value_name = "ID")]
-        after: Option<String>,
-        /// Forget what the tasks wait for, so that they may stand in front of it
-        #[arg(long)]
-        drop_dependency: bool,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    Move(Box<MoveArgs>),
     /// Add an order that runs before the other open tasks (the newest first), or, without text, list
     /// the open tasks in the order they run
-    Order {
-        /// What you want done. Without it the open tasks are listed
-        #[arg(required_unless_present_any = ["from", "limit", "json"])]
-        text: Option<String>,
-        /// Listing: start at this task
-        #[arg(long, value_name = "ID", conflicts_with = "text")]
-        from: Option<String>,
-        /// Listing: at most this many tasks
-        #[arg(long, value_name = "N", conflicts_with = "text")]
-        limit: Option<usize>,
-        /// Listing: print JSON
-        #[arg(long, conflicts_with = "text")]
-        json: bool,
-        /// The id of the task. Default: the next free T number
-        #[arg(long)]
-        id: Option<String>,
-        /// How to tell that it is done
-        #[arg(long, default_value = "")]
-        acceptance: String,
-        /// Add a planning task
-        #[arg(long)]
-        plan: bool,
-        /// Run it right behind these tasks, and only when they are done, not before all open tasks
-        #[arg(long, value_delimiter = ',', value_name = "ID")]
-        after: Vec<String>,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    Order(Box<OrderArgs>),
     /// Take over the queue of another task loop, from its JSON file
-    Import {
-        /// A file with { "items": [ { "id", "title", "kind", "status", "owner", "acceptance", "result", "command" } ] }
-        #[arg(long)]
-        from: PathBuf,
-        /// What the arguments of a command item follow, such as the name of the project's tool
-        #[arg(long, default_value = "")]
-        command_prefix: String,
-        /// Check the file and show the result, but add nothing
-        #[arg(long)]
-        dry_run: bool,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    Import(Box<ImportArgs>),
     /// Report a task as done
-    Done {
-        id: String,
-        #[arg(long)]
-        result: String,
-        /// The Perforce changelist that holds the work (jobs in Perforce)
-        #[arg(long, conflicts_with = "no_changes")]
-        changelist: Option<u32>,
-        /// The task changed no files (jobs in Perforce)
-        #[arg(long)]
-        no_changes: bool,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    Done(DoneArgs),
     /// Report that only the user can move a task on
     Block {
         id: String,
@@ -489,6 +408,8 @@ enum TaskCommand {
         #[command(flatten)]
         job: TaskJob,
     },
+    /// Change the id or title of a task, and update what waits for it
+    Rename(RenameArgs),
     /// Change the title of a task
     Retitle {
         id: String,
@@ -496,47 +417,8 @@ enum TaskCommand {
         #[command(flatten)]
         job: TaskJob,
     },
-    /// Change a task: its agent, model, details, acceptance or what it waits for
-    Set {
-        id: String,
-        /// The agent, or "-" for the job's
-        #[arg(long)]
-        agent: Option<String>,
-        /// The model, or "-" for the default
-        #[arg(long)]
-        model: Option<String>,
-        /// New details
-        #[arg(long)]
-        details: Option<String>,
-        /// New details from a file, or "-" for standard input
-        #[arg(long, value_name = "PATH", conflicts_with = "details")]
-        details_file: Option<String>,
-        /// Add text to the end of the details, after a blank line
-        #[arg(long, value_name = "TEXT", conflicts_with_all = ["details", "details_file"])]
-        append_details: Option<String>,
-        /// As --append-details, with the text from a file, or "-" for standard input
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["details", "details_file", "append_details"])]
-        append_details_file: Option<String>,
-        /// New acceptance
-        #[arg(long)]
-        acceptance: Option<String>,
-        /// New acceptance from a file, or "-" for standard input
-        #[arg(long, value_name = "PATH", conflicts_with = "acceptance")]
-        acceptance_file: Option<String>,
-        /// The task waits for these tasks (replaces what it waited for)
-        #[arg(
-            long,
-            value_delimiter = ',',
-            value_name = "ID",
-            conflicts_with = "no_dependency"
-        )]
-        after: Vec<String>,
-        /// The task waits for no task
-        #[arg(long)]
-        no_dependency: bool,
-        #[command(flatten)]
-        job: TaskJob,
-    },
+    /// Change a task: its title, agent, model, details, acceptance or what it waits for
+    Set(Box<SetArgs>),
     /// Open a blocked or done task again
     Reopen {
         id: String,
@@ -546,6 +428,160 @@ enum TaskCommand {
         #[command(flatten)]
         job: TaskJob,
     },
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    id: String,
+    /// Print only this field, as raw text: details, acceptance, result, last_failure, handoff, status,
+    /// kind, agent, model, depends_on, after, waits_for, changelist, minutes, attempts, title, lane
+    #[arg(long, value_name = "NAME", conflicts_with = "json")]
+    field: Option<String>,
+    /// Print the whole task as JSON
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct MoveArgs {
+    #[arg(required = true, value_name = "ID")]
+    ids: Vec<String>,
+    /// Stand right before this task
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "after",
+        required_unless_present = "after"
+    )]
+    before: Option<String>,
+    /// Stand right behind this task
+    #[arg(long, value_name = "ID")]
+    after: Option<String>,
+    /// Forget what the tasks wait for, so that they may stand in front of it
+    #[arg(long)]
+    drop_dependency: bool,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct OrderArgs {
+    /// What you want done. Without it the open tasks are listed
+    #[arg(required_unless_present_any = ["from", "limit", "json"])]
+    text: Option<String>,
+    /// Listing: start at this task
+    #[arg(long, value_name = "ID", conflicts_with = "text")]
+    from: Option<String>,
+    /// Listing: at most this many tasks
+    #[arg(long, value_name = "N", conflicts_with = "text")]
+    limit: Option<usize>,
+    /// Listing: print JSON
+    #[arg(long, conflicts_with = "text")]
+    json: bool,
+    /// The id of the task. Default: the next free T number
+    #[arg(long)]
+    id: Option<String>,
+    /// How to tell that it is done
+    #[arg(long, default_value = "")]
+    acceptance: String,
+    /// Add a planning task
+    #[arg(long)]
+    plan: bool,
+    /// Run it right behind these tasks, and only when they are done, not before all open tasks
+    #[arg(long, value_delimiter = ',', value_name = "ID")]
+    after: Vec<String>,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    /// A file with { "items": [ { "id", "title", "kind", "status", "owner", "acceptance", "result", "command" } ] }
+    #[arg(long)]
+    from: PathBuf,
+    /// What the arguments of a command item follow, such as the name of the project's tool
+    #[arg(long, default_value = "")]
+    command_prefix: String,
+    /// Check the file and show the result, but add nothing
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct DoneArgs {
+    id: String,
+    #[arg(long)]
+    result: String,
+    /// The Perforce changelist that holds the work (jobs in Perforce)
+    #[arg(long, conflicts_with = "no_changes")]
+    changelist: Option<u32>,
+    /// The task changed no files (jobs in Perforce)
+    #[arg(long)]
+    no_changes: bool,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct RenameArgs {
+    id: String,
+    /// The new id of the task
+    #[arg(required_unless_present = "title")]
+    new_id: Option<String>,
+    /// Also change the title (or change only the title when no new id is given)
+    #[arg(long)]
+    title: Option<String>,
+    #[command(flatten)]
+    job: TaskJob,
+}
+
+#[derive(Args)]
+struct SetArgs {
+    id: String,
+    /// New title
+    #[arg(long)]
+    title: Option<String>,
+    /// The agent, or "-" for the job's
+    #[arg(long)]
+    agent: Option<String>,
+    /// The model, or "-" for the default
+    #[arg(long)]
+    model: Option<String>,
+    /// New details
+    #[arg(long)]
+    details: Option<String>,
+    /// New details from a file, or "-" for standard input
+    #[arg(long, value_name = "PATH", conflicts_with = "details")]
+    details_file: Option<String>,
+    /// Add text to the end of the details, after a blank line
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["details", "details_file"])]
+    append_details: Option<String>,
+    /// As --append-details, with the text from a file, or "-" for standard input
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["details", "details_file", "append_details"])]
+    append_details_file: Option<String>,
+    /// New acceptance
+    #[arg(long)]
+    acceptance: Option<String>,
+    /// New acceptance from a file, or "-" for standard input
+    #[arg(long, value_name = "PATH", conflicts_with = "acceptance")]
+    acceptance_file: Option<String>,
+    /// The task waits for these tasks (replaces what it waited for)
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "ID",
+        conflicts_with = "no_dependency"
+    )]
+    after: Vec<String>,
+    /// The task waits for no task
+    #[arg(long)]
+    no_dependency: bool,
+    #[command(flatten)]
+    job: TaskJob,
 }
 
 #[derive(Args)]
@@ -1468,12 +1504,12 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 );
             }
         }
-        TaskCommand::Show {
+        TaskCommand::Show(ShowArgs {
             id,
             field,
             json,
             job,
-        } => {
+        }) => {
             let task = open(job)?.1.get(&id)?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&task)?);
@@ -1484,6 +1520,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
         }
         TaskCommand::Add(args) => {
+            let args = *args;
             let (dir, queue) = open(args.job)?;
             own_job_only(&dir)?;
             let kind = match (&args.command, args.plan) {
@@ -1548,13 +1585,14 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 say_if_running(&dir);
             }
         }
-        TaskCommand::Move {
-            ids,
-            before,
-            after,
-            drop_dependency,
-            job,
-        } => {
+        TaskCommand::Move(args) => {
+            let MoveArgs {
+                ids,
+                before,
+                after,
+                drop_dependency,
+                job,
+            } = *args;
             refuse_inside_session("move tasks")?;
             let (dir, queue) = open(job)?;
             let (place, said) = match (before, after) {
@@ -1576,26 +1614,23 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
             say_if_running(&dir);
         }
-        TaskCommand::Order {
-            text: None,
-            from,
-            limit,
-            json,
-            job,
-            ..
-        } => {
-            let tasks = open(job)?.1.tasks()?;
-            task_order(&tasks, from.as_deref(), limit, json)?;
-        }
-        TaskCommand::Order {
-            text: Some(text),
-            id,
-            acceptance,
-            plan,
-            after,
-            job,
-            ..
-        } => {
+        TaskCommand::Order(args) => {
+            let OrderArgs {
+                text,
+                from,
+                limit,
+                json,
+                id,
+                acceptance,
+                plan,
+                after,
+                job,
+            } = *args;
+            let Some(text) = text else {
+                let tasks = open(job)?.1.tasks()?;
+                task_order(&tasks, from.as_deref(), limit, json)?;
+                return Ok(());
+            };
             refuse_inside_session("give orders")?;
             let title: String = text
                 .lines()
@@ -1649,22 +1684,23 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
             say_if_running(&dir);
         }
-        TaskCommand::Import {
-            from,
-            command_prefix,
-            dry_run,
-            job,
-        } => {
+        TaskCommand::Import(args) => {
+            let ImportArgs {
+                from,
+                command_prefix,
+                dry_run,
+                job,
+            } = *args;
             refuse_inside_session("import a queue")?;
             import::import(&open(job)?.1, &from, &command_prefix, dry_run)?;
         }
-        TaskCommand::Done {
+        TaskCommand::Done(DoneArgs {
             id,
             result,
             changelist,
             no_changes,
             job,
-        } => {
+        }) => {
             own_task_only(&id)?;
             let (dir, queue) = open(job)?;
             own_job_only(&dir)?;
@@ -1702,6 +1738,90 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             say!("{}", ui::ok(format!("Task {id} is cancelled.")));
             say_if_running(&dir);
         }
+        TaskCommand::Rename(RenameArgs {
+            id,
+            new_id,
+            title,
+            job,
+        }) => {
+            refuse_inside_session("rename tasks")?;
+            match new_id {
+                None => {
+                    let title = title.unwrap_or_default().trim().to_string();
+                    if title.is_empty() {
+                        bail!("the title is empty");
+                    }
+                    let canonical = open(job)?.1.update(&id, |task| {
+                        task.title = title;
+                        Ok(task.id.clone())
+                    })?;
+                    say!("{}", ui::ok(format!("Task {canonical} has a new title.")));
+                }
+                Some(new_id) => {
+                    let (dir, queue) = open(job)?;
+                    let job = dir.load_job()?;
+                    let task = queue.get(&id)?;
+                    if job.board.is_some() && task.team.is_empty() {
+                        bail!(
+                            "task '{}' belongs to the team board and keeps its board id",
+                            task.id
+                        );
+                    }
+                    let is_conflict = dir.load_state()?.lanes.values().any(|known| {
+                        known
+                            .conflict_task
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&task.id))
+                    });
+                    if is_conflict && dir.is_running() {
+                        bail!(
+                            "task '{}' resolves a lane merge conflict while the worker runs: pause the job before renaming it",
+                            task.id
+                        );
+                    }
+                    let (old_id, new_id) = queue.rename(&id, &new_id, title.as_deref())?;
+                    let mut updated_links = 0;
+                    if old_id != new_id {
+                        if is_conflict {
+                            let mut state = dir.load_state()?;
+                            for known in state.lanes.values_mut() {
+                                if known
+                                    .conflict_task
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(&old_id))
+                                {
+                                    known.conflict_task = Some(new_id.clone());
+                                }
+                            }
+                            dir.save_state(&state)?;
+                        }
+                        rename_task_files(&dir, &job, &old_id, &new_id)?;
+                        updated_links = links::rename_task(home, &dir.id, &old_id, &new_id)?;
+                    }
+                    match (old_id == new_id, title.is_some()) {
+                        (true, true) => {
+                            say!("{}", ui::ok(format!("Task {old_id} has a new title.")))
+                        }
+                        (true, false) => say!(
+                            "{}",
+                            ui::ok(format!("Task {old_id} is already named {new_id}."))
+                        ),
+                        (false, true) => say!(
+                            "{}",
+                            ui::ok(format!(
+                                "Renamed task {old_id} to {new_id} with a new title."
+                            ))
+                        ),
+                        (false, false) => {
+                            say!("{}", ui::ok(format!("Renamed task {old_id} to {new_id}.")))
+                        }
+                    }
+                    if updated_links > 0 {
+                        say!("  Updated {updated_links} link(s) in other jobs.");
+                    }
+                }
+            }
+        }
         TaskCommand::Retitle { id, title, job } => {
             refuse_inside_session("retitle tasks")?;
             let title = title.trim().to_string();
@@ -1714,20 +1834,22 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             })?;
             say!("{}", ui::ok(format!("Task {id} has a new title.")));
         }
-        TaskCommand::Set {
-            id,
-            agent,
-            model,
-            details,
-            details_file,
-            append_details,
-            append_details_file,
-            acceptance,
-            acceptance_file,
-            after,
-            no_dependency,
-            job,
-        } => {
+        TaskCommand::Set(args) => {
+            let SetArgs {
+                id,
+                title,
+                agent,
+                model,
+                details,
+                details_file,
+                append_details,
+                append_details_file,
+                acceptance,
+                acceptance_file,
+                after,
+                no_dependency,
+                job,
+            } = *args;
             // The orchestrator steers the tasks that wait. No other session changes a task.
             let orchestrator = std::env::var_os(store::ORCHESTRATOR_VARIABLE).is_some();
             if !orchestrator {
@@ -1752,11 +1874,22 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                     ))
                 }
             };
+            let title = match title {
+                Some(title) => {
+                    let title = title.trim().to_string();
+                    if title.is_empty() {
+                        bail!("the title is empty");
+                    }
+                    Some(title)
+                }
+                None => None,
+            };
             let details = details.or(read_text(details_file)?);
             let appended = append_details.or(read_text(append_details_file)?);
             let acceptance = acceptance.or(read_text(acceptance_file)?);
             let dependency = no_dependency || !after.is_empty();
-            if agent.is_none()
+            if title.is_none()
+                && agent.is_none()
                 && model.is_none()
                 && details.is_none()
                 && appended.is_none()
@@ -1764,7 +1897,7 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 && !dependency
             {
                 bail!(
-                    "give --agent, --model, --details, --append-details, --acceptance, --after or --no-dependency"
+                    "give --title, --agent, --model, --details, --append-details, --acceptance, --after or --no-dependency"
                 );
             }
             let (dir, queue) = open(job)?;
@@ -1788,6 +1921,9 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
             }
             let value = |text: String| Some(text).filter(|t| t != "-");
             queue.update(&id, |task| {
+                if let Some(title) = title {
+                    task.title = title;
+                }
                 if let Some(agent) = agent {
                     task.agent = value(agent);
                     task.ran_by.clear();
@@ -1853,6 +1989,59 @@ fn task(home: &Home, command: TaskCommand) -> Result<()> {
                 queue.reopen(&id, &note)?;
             }
             say!("{}", ui::ok(format!("Task {id} is open again.")));
+        }
+    }
+    Ok(())
+}
+
+/// Renames per-task sidecar files and updates Perforce offline leader references.
+fn rename_task_files(dir: &JobDir, job: &Job, old_id: &str, new_id: &str) -> Result<()> {
+    let pairs = [
+        (
+            dir.root().join(format!("p4-{old_id}.json")),
+            dir.root().join(format!("p4-{new_id}.json")),
+        ),
+        (
+            dir.root().join(format!("baseline-{old_id}.json")),
+            dir.root().join(format!("baseline-{new_id}.json")),
+        ),
+        (
+            dir.root().join(format!("requests-{old_id}.json")),
+            dir.root().join(format!("requests-{new_id}.json")),
+        ),
+        (
+            job.temp.join(format!("description-{old_id}.txt")),
+            job.temp.join(format!("description-{new_id}.txt")),
+        ),
+        (
+            job.temp.join(format!("deliver-{old_id}.json")),
+            job.temp.join(format!("deliver-{new_id}.json")),
+        ),
+    ];
+    for (from, to) in pairs {
+        if from.exists() && from != to {
+            std::fs::rename(&from, &to)
+                .with_context(|| format!("cannot rename {} to {}", from.display(), to.display()))?;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir.root()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("p4-")
+                && name.ends_with(".json")
+                && name != "p4-theirs.json"
+                && check::Journal::load(&path)
+                    .is_ok_and(|journal| journal.joined.eq_ignore_ascii_case(old_id))
+            {
+                check::Journal::update(&path, |journal| {
+                    if journal.joined.eq_ignore_ascii_case(old_id) {
+                        journal.joined = new_id.to_string();
+                    }
+                    Ok(())
+                })?;
+            }
         }
     }
     Ok(())

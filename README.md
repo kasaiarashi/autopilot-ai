@@ -406,7 +406,7 @@ deliver = "python tools/deliver.py"             # for example: commit and push
 | `autopilot stop [--all]` | End the worker and its sessions now. |
 | `autopilot task order "also update the docs"` | Add work that runs next; the newest order first. `--id`, `--acceptance`, `--plan`. `--after <id>` runs it right behind that task, when that is done, instead of before all open tasks. |
 | `autopilot p4 edit` / `add` / `delete` / `move` | For sessions of a Perforce job: open files in the task's changelist. |
-| `autopilot task list` / `add` / `move` / `set` / `reopen <id>` | Manage the queue. See [The order of tasks](#the-order-of-tasks). |
+| `autopilot task list` / `add` / `move` / `rename` / `set` / `reopen <id>` | Manage the queue. See [The order of tasks](#the-order-of-tasks). |
 | `autopilot task import --from queue.json [--dry-run]` | Take over another loop's queue. The file holds `items` with `id`, `title`, `kind` (`implement`, `plan`, `command`), `status` (`open`, `active`, `done`, `parked`), `owner`, `acceptance`, `result` and `command` (its arguments, after `--command-prefix`). Ids stay. The active item runs first, then the owner's, then the others; parked ones become blocked. |
 | `autopilot limits [clear]` | Usage limits of the agents. |
 | `autopilot orchestrator <agent[/model]\|off\|default> [jobs]` | Who leads these jobs. See [Orchestrator](#orchestrator). |
@@ -646,8 +646,9 @@ autopilot task show T9                                # status, kind, agent, mod
 autopilot task show T9 --field result                 # one field, raw text (also --json for the whole task)
 autopilot task set T9 --after T4,T6                   # what it waits for (--no-dependency clears it)
 autopilot task set T9 --append-details "more text"    # added after a blank line (--append-details-file PATH)
-autopilot task set T9 --details-file notes.md         # also --acceptance-file; "-" reads standard input
-autopilot task retitle T9 "New title"
+autopilot task set T9 --details-file notes.md         # also --title and --acceptance-file; "-" reads standard input
+autopilot task rename T9 FIX-9                        # change the id and update what waits for it (also --title)
+autopilot task rename T9 --title "New title"          # or `autopilot task retitle T9 "New title"`
 autopilot task cancel T9 --reason "not needed"        # closed, not counted as done
 ```
 

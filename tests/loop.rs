@@ -104,6 +104,10 @@ fn main() {
             tasks_are_read_edited_cancelled_and_listed_short,
         ),
         (
+            "tasks_can_be_renamed_and_linked_queues_stay_in_sync",
+            tasks_can_be_renamed_and_linked_queues_stay_in_sync,
+        ),
+        (
             "tasks_are_placed_moved_and_given_priority",
             tasks_are_placed_moved_and_given_priority,
         ),
@@ -1749,6 +1753,274 @@ fn tasks_are_read_edited_cancelled_and_listed_short() {
     let list: serde_json::Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list[0]["id"], "X");
     assert!(rig.ok(&["task", "list", "--id-prefix", "t"]).contains("T1"));
+}
+
+fn tasks_can_be_renamed_and_linked_queues_stay_in_sync() {
+    let rig = Rig::new();
+    let dir_a = rig.create(serde_json::json!({
+        "tasks": [
+            { "title": "first" },
+            { "title": "second", "depends_on": ["T1"] },
+            { "title": "third" },
+            { "title": "fourth" },
+            { "title": "fifth" }
+        ]
+    }));
+    let job_a = dir_a.id.clone();
+
+    // Link a second job in another project to T1 of job_a.
+    let project_b = rig._root.path().join("project-b");
+    fs::create_dir_all(&project_b).unwrap();
+    rig.ok(&["link", "add", "proj-a", rig.project.to_str().unwrap()]);
+    let plan_b = rig._root.path().join("plan-b.json");
+    fs::write(
+        &plan_b,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "title": "Job B",
+            "goal": "Wait for proj-a",
+            "acceptance": "Done",
+            "agent": "fake",
+            "perforce": "off",
+            "tasks": [
+                { "title": "consume", "depends_on": ["proj-a:T1"] }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_b = rig.ok(&[
+        "job",
+        "create",
+        "--from",
+        plan_b.to_str().unwrap(),
+        "--workdir",
+        project_b.to_str().unwrap(),
+    ]);
+    let job_b = out_b
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("Created job ")
+                .or_else(|| l.split("Created job ").nth(1))
+        })
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    let dir_b = Home::new(rig.home.clone()).open_job(&job_b).unwrap();
+
+    // Sidecar files and conflict_task in state.json should follow the rename.
+    let loaded_a = dir_a.load_job().unwrap();
+    fs::create_dir_all(&loaded_a.temp).unwrap();
+    fs::write(dir_a.root().join("p4-T1.json"), "{}\n").unwrap();
+    fs::write(dir_a.root().join("p4-T2.json"), "{\"joined\":\"T1\"}\n").unwrap();
+    fs::write(dir_a.root().join("baseline-T1.json"), "{}\n").unwrap();
+    fs::write(dir_a.root().join("requests-T1.json"), "[]\n").unwrap();
+    fs::write(loaded_a.temp.join("description-T1.txt"), "desc\n").unwrap();
+    let mut state_a = dir_a.load_state().unwrap();
+    state_a.lanes.insert(
+        "side".into(),
+        autopilot::store::LaneState {
+            root: rig._root.path().join("wt"),
+            branch: "b".into(),
+            conflict_task: Some("T1".into()),
+        },
+    );
+    dir_a.save_state(&state_a).unwrap();
+
+    // Rename ID only, verify dependencies, links, sidecar files, and state.
+    let said = rig.ok(&["task", "rename", "T1", "API-1", "--job", &job_a]);
+    assert!(said.contains("API-1"), "{said}");
+    assert!(said.contains("1 link(s)"), "{said}");
+    assert_eq!(queue_order(&rig), ["API-1", "T2", "T3", "T4", "T5"]);
+    assert_eq!(
+        rig.ok(&[
+            "task",
+            "show",
+            "T2",
+            "--field",
+            "depends_on",
+            "--job",
+            &job_a
+        ])
+        .trim(),
+        "API-1"
+    );
+    assert_eq!(
+        rig.ok(&["task", "show", "T1", "--field", "after", "--job", &job_b])
+            .trim(),
+        "proj-a:API-1"
+    );
+    assert_eq!(dir_b.queue().get("T1").unwrap().after[0].task, "API-1");
+    assert!(dir_a.root().join("p4-API-1.json").exists());
+    assert!(!dir_a.root().join("p4-T1.json").exists());
+    assert!(
+        fs::read_to_string(dir_a.root().join("p4-T2.json"))
+            .unwrap()
+            .contains("\"API-1\"")
+    );
+    assert!(dir_a.root().join("baseline-API-1.json").exists());
+    assert!(dir_a.root().join("requests-API-1.json").exists());
+    assert!(loaded_a.temp.join("description-API-1.txt").exists());
+    assert_eq!(
+        dir_a.load_state().unwrap().lanes["side"]
+            .conflict_task
+            .as_deref(),
+        Some("API-1")
+    );
+
+    // Rename ID + title together, then title-only via `task rename --title` and `task set --title`.
+    rig.ok(&[
+        "task", "rename", "API-1", "API-2", "--title", "New API", "--job", &job_a,
+    ]);
+    assert_eq!(
+        rig.ok(&["task", "show", "API-2", "--field", "title", "--job", &job_a])
+            .trim(),
+        "New API"
+    );
+    assert_eq!(
+        rig.ok(&[
+            "task",
+            "show",
+            "T2",
+            "--field",
+            "depends_on",
+            "--job",
+            &job_a
+        ])
+        .trim(),
+        "API-2"
+    );
+    assert_eq!(dir_b.queue().get("T1").unwrap().after[0].task, "API-2");
+
+    rig.ok(&[
+        "task",
+        "rename",
+        "API-2",
+        "--title",
+        "Title via rename",
+        "--job",
+        &job_a,
+    ]);
+    assert_eq!(
+        rig.ok(&["task", "show", "API-2", "--field", "title", "--job", &job_a])
+            .trim(),
+        "Title via rename"
+    );
+
+    rig.ok(&[
+        "task",
+        "set",
+        "API-2",
+        "--title",
+        "Title via set",
+        "--job",
+        &job_a,
+    ]);
+    assert_eq!(
+        rig.ok(&["task", "show", "API-2", "--field", "title", "--job", &job_a])
+            .trim(),
+        "Title via set"
+    );
+    // Empty --title on `task set` is refused without mutating other fields.
+    assert!(
+        !rig.autopilot(&[
+            "task",
+            "set",
+            "API-2",
+            "--title",
+            "   ",
+            "--details",
+            "should-not-write",
+            "--job",
+            &job_a
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !rig.ok(&[
+            "task", "show", "API-2", "--field", "details", "--job", &job_a
+        ])
+        .contains("should-not-write")
+    );
+
+    // Done, blocked and cancelled tasks can be renamed.
+    rig.ok(&[
+        "task", "done", "T3", "--result", "finished", "--job", &job_a,
+    ]);
+    rig.ok(&["task", "rename", "T3", "DONE-3", "--job", &job_a]);
+    assert_eq!(
+        rig.ok(&[
+            "task", "show", "DONE-3", "--field", "status", "--job", &job_a
+        ])
+        .trim(),
+        "done"
+    );
+    rig.ok(&[
+        "task", "block", "T4", "--reason", "waiting", "--job", &job_a,
+    ]);
+    rig.ok(&["task", "rename", "T4", "BLK-4", "--job", &job_a]);
+    assert_eq!(
+        rig.ok(&[
+            "task", "show", "BLK-4", "--field", "status", "--job", &job_a
+        ])
+        .trim(),
+        "blocked"
+    );
+    rig.ok(&["task", "cancel", "T5", "--reason", "skip", "--job", &job_a]);
+    rig.ok(&["task", "rename", "T5", "CAN-5", "--job", &job_a]);
+    assert_eq!(
+        rig.ok(&[
+            "task", "show", "CAN-5", "--field", "status", "--job", &job_a
+        ])
+        .trim(),
+        "cancelled"
+    );
+
+    // Active, reported and delivering tasks cannot be renamed.
+    for status in [
+        autopilot::store::Status::Active,
+        autopilot::store::Status::Reported,
+        autopilot::store::Status::Delivering,
+    ] {
+        dir_a
+            .queue()
+            .update("T2", |t| {
+                t.status = status;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !rig.autopilot(&["task", "rename", "T2", "LIVE-2", "--job", &job_a])
+                .status
+                .success(),
+            "{status:?}"
+        );
+    }
+    dir_a
+        .queue()
+        .update("T2", |t| {
+            t.status = autopilot::store::Status::Open;
+            Ok(())
+        })
+        .unwrap();
+
+    // Duplicate ID, invalid ID, and running inside a worker session are refused.
+    assert!(
+        !rig.autopilot(&["task", "rename", "T2", "api-2", "--job", &job_a])
+            .status
+            .success()
+    );
+    assert!(
+        !rig.autopilot(&["task", "rename", "T2", "bad:id", "--job", &job_a])
+            .status
+            .success()
+    );
+    let in_session = rig
+        .command(&["task", "rename", "T2", "SESSION-2", "--job", &job_a])
+        .env("AUTOPILOT_SESSION", "1")
+        .output()
+        .unwrap();
+    assert!(!in_session.status.success());
 }
 
 fn tasks_are_placed_moved_and_given_priority() {

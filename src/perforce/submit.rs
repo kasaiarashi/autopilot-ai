@@ -49,8 +49,17 @@ pub fn server(at: At) -> Result<Server> {
         return Ok(Server::Ready);
     }
     let said = format!("{} {}", answer.output.trim(), answer.errors.trim());
+    Ok(if needs_login(&said) {
+        Server::Login(said.trim().to_string())
+    } else {
+        Server::Offline(said.trim().to_string())
+    })
+}
+
+/// Whether what `p4` said means that a person must log in.
+pub(super) fn needs_login(said: &str) -> bool {
     let lower = said.to_ascii_lowercase();
-    let login = [
+    [
         "ticket",
         "not logged in",
         "password",
@@ -58,12 +67,7 @@ pub fn server(at: At) -> Result<Server> {
         "session expired",
     ]
     .iter()
-    .any(|words| lower.contains(words));
-    Ok(if login {
-        Server::Login(said.trim().to_string())
-    } else {
-        Server::Offline(said.trim().to_string())
-    })
+    .any(|words| lower.contains(words))
 }
 
 /// The files of a changelist.

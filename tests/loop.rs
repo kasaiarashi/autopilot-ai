@@ -209,6 +209,10 @@ fn main() {
             perforce_tasks_are_submitted_by_autopilot,
         ),
         (
+            "perforce_login_that_ends_soon_is_told",
+            perforce_login_that_ends_soon_is_told,
+        ),
+        (
             "perforce_unopened_changes_are_held",
             perforce_unopened_changes_are_held,
         ),
@@ -3403,6 +3407,69 @@ fn perforce_tasks_are_submitted_by_autopilot() {
     .unwrap();
     let output = rig.autopilot(&["job", "create", "--from", plan.to_str().unwrap()]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("works in place"));
+}
+
+/// A login for `seconds` on the rig's server, which asks for a password from then on.
+fn log_in_for(rig: &mut Rig, seconds: u64) {
+    let input = |rig: &Rig, arguments: &[&str], text: &str| {
+        let mut command = rig.p4_command(arguments);
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let group = format!("Group: short\nTimeout: {seconds}\nUsers:\n\ttester\n");
+    input(rig, &["group", "-i"], &group);
+    input(rig, &["passwd"], "Secret-pass-1234\nSecret-pass-1234\n");
+    input(rig, &["login"], "Secret-pass-1234\n");
+}
+
+fn perforce_login_that_ends_soon_is_told() {
+    let Some(mut rig) = p4_rig() else {
+        return;
+    };
+    let command = if cfg!(windows) {
+        "type \"%AUTOPILOT_NOTE_FILE%\" >> \"%AUTOPILOT_TEST_NOTES%\""
+    } else {
+        "cat \"$AUTOPILOT_NOTE_FILE\" >> \"$AUTOPILOT_TEST_NOTES\""
+    };
+    let notes = rig.home.join("notes-got.txt");
+    let settings = rig.home.join("config.toml");
+    let mut text = fs::read_to_string(&settings).unwrap();
+    text.push_str(&format!("\n[notify]\ncommand = '''{command}'''\n"));
+    fs::write(&settings, text).unwrap();
+    rig.environment
+        .push(("AUTOPILOT_TEST_NOTES", notes.display().to_string()));
+    let job = rig.create(serde_json::json!({}));
+    log_in_for(&mut rig, 12 * 3600);
+    let status = rig.ok(&["status", &job.id]);
+    assert!(
+        status.contains("login expires in 11 hours")
+            || status.contains("login expires in 12 hours"),
+        "{status}"
+    );
+    assert!(rig.ok(&["status", "--all"]).contains("login expires in"));
+    rig.script(&["fake p4-edit", "fake complete"]);
+    assert_eq!(rig.run(&job), JobStatus::Completed);
+    let told = || {
+        fs::read_to_string(&notes)
+            .unwrap()
+            .matches("login expires soon")
+            .count()
+    };
+    assert!(told() > 0, "{}", fs::read_to_string(&notes).unwrap());
+    // The same ticket is told of once, whichever worker asks.
+    let before = told();
+    let second = rig.create(serde_json::json!({}));
+    rig.script(&["fake p4-new", "fake complete"]);
+    assert_eq!(rig.run(&second), JobStatus::Completed);
+    assert_eq!(told(), before);
 }
 
 fn perforce_unopened_changes_are_held() {

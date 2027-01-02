@@ -5,6 +5,7 @@
 
 pub mod check;
 pub mod hook;
+pub mod login;
 pub mod offline;
 pub mod open;
 pub mod submit;

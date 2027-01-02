@@ -314,6 +314,8 @@ Know the limits:
 
 `perforce_offline = false` makes the queue wait for the server instead.
 
+**Before the login ends.** From 3 days before, `autopilot status` and `autopilot status --all` say in red when the Perforce login expires. A day before, a running worker sends a note and a desktop pop-up, once for each ticket. With no worker running, nothing is sent. Renew with `p4 login`.
+
 ### Changes that nobody opened
 
 Where files are always writable, a script, build or tool can change one without opening it, and Perforce says nothing. So autopilot runs `p4 reconcile -n` (a preview that changes nothing) before and after each session of a task, and before and after command tasks.

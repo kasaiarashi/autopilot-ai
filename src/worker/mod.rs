@@ -18,6 +18,7 @@ use crate::cleanup;
 use crate::git;
 use crate::links;
 use crate::notify::Level;
+use crate::perforce;
 use crate::store::ReviewGate;
 use crate::store::{
     self, AgentLimit, CLAUDE, CLAUDE_API, Config, Home, Job, JobDir, JobState, JobStatus, Kind,
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant};
 const NO_CREDIT_HOURS: i64 = 24;
 /// The longest wait before Perforce is asked again.
 const PERFORCE_RETRY_SECONDS: u64 = 60;
+const LOGIN_LOOK: Duration = Duration::from_secs(15 * 60);
 
 /// Why the job ended.
 struct Finish {
@@ -180,6 +182,7 @@ pub fn run(home: &Home, dir: &JobDir) -> Result<JobStatus> {
         folder,
         woken: HashSet::new(),
         links_looked: None,
+        login_looked: None,
     };
     match cleanup::sweep(home, false) {
         Ok(lines) => {
@@ -273,6 +276,8 @@ struct Worker {
     woken: HashSet<String>,
     /// When the worker last looked whether another queue works with this one.
     links_looked: Option<Instant>,
+    /// When the Perforce login was last looked at.
+    login_looked: Option<Instant>,
 }
 
 /// What one worker hands to the next, beside the job's files.
@@ -321,6 +326,7 @@ impl Worker {
 
         let mut pause_logged = false;
         loop {
+            self.watch_login();
             let paused = shared.dir.pause_file().exists();
             if paused && !pause_logged && !self.state.running.is_empty() {
                 pause_logged = true;
@@ -394,6 +400,29 @@ impl Worker {
     /// How long this run of the job has gone on, over every handover.
     fn counted_seconds(&self) -> u64 {
         self.carried_seconds + self.started.elapsed().as_secs()
+    }
+
+    /// Sends a note a day before the Perforce login ends, while there is still time to renew it.
+    fn watch_login(&mut self) {
+        let shared = self.shared.clone();
+        if shared.job.perforce == crate::store::Delivery::Off
+            || self
+                .login_looked
+                .is_some_and(|at| at.elapsed() < LOGIN_LOOK)
+        {
+            return;
+        }
+        self.login_looked = Some(Instant::now());
+        let scratch = shared.job.temp.join("p4-login");
+        match perforce::login::due_note(&shared.home, &shared.job.workdir, &scratch) {
+            Ok(Some(warning)) => {
+                shared.log(&warning);
+                shared.alert("Perforce login expires soon", &warning);
+                shared.notify(Level::Warning, "Perforce login expires soon", vec![warning]);
+            }
+            Ok(None) => {}
+            Err(error) => shared.log(&format!("cannot watch the Perforce login: {error:#}")),
+        }
     }
 
     fn limit_reached(&self) -> Option<String> {

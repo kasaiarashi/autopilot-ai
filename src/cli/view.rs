@@ -1,6 +1,7 @@
 //! The commands that show what is going on: status, job list, limits, logs and the live transcripts.
 
 use crate::cli::autostart::Startup;
+use crate::perforce::login::{self, Login};
 use crate::say;
 use crate::store::{Delivery, Home, Job, JobDir, JobState, JobStatus, SharedLimits, Status, Task};
 use crate::ui::{self, BLUE, BOLD, CYAN, DIM, HEADING, MAGENTA, RED, YELLOW, paint};
@@ -177,6 +178,11 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
         paint(BOLD, ui::clip(&job.title, width - 24)),
         paint(style.bold(), label)
     );
+    let login = match job.perforce {
+        Delivery::Off => None,
+        _ => perforce_login(home, &job),
+    };
+    login_warning(login.as_ref().and_then(Login::warning));
     let field = |name: &str, value: String| say!("  {} {value}", paint(DIM, format!("{name:<9}")));
     field("job", job.id.clone());
     field("project", job.project().display().to_string());
@@ -192,13 +198,17 @@ pub fn status(dir: &JobDir, home: &Home) -> Result<()> {
         Ok(Startup::Off) => field("startup", paint(DIM, "off (`autopilot autostart`)")),
         Err(_) => {}
     }
-    match job.perforce {
-        Delivery::Off => {}
-        Delivery::Changelist => field("perforce", "changelists stay pending".to_string()),
-        Delivery::Submit => field(
-            "perforce",
-            "autopilot submits each verified task".to_string(),
-        ),
+    let delivery = match job.perforce {
+        Delivery::Off => None,
+        Delivery::Changelist => Some("changelists stay pending"),
+        Delivery::Submit => Some("autopilot submits each verified task"),
+    };
+    if let Some(delivery) = delivery {
+        let left = match login {
+            Some(Login::Left(seconds)) => format!(" · login valid for {}", login::span(seconds)),
+            _ => String::new(),
+        };
+        field("perforce", format!("{delivery}{left}"));
     }
     if let Some(tree) = &job.worktree {
         field("branch", tree.branch.clone());
@@ -553,6 +563,35 @@ pub fn limits(home: &Home) -> Result<()> {
     limit_lines(home)
 }
 
+fn perforce_login(home: &Home, job: &Job) -> Option<Login> {
+    // Not the job's temp folder: a look at the status must not bring back one that was cleaned up.
+    login::check(&job.workdir, &home.root().join("p4-query"))
+}
+
+fn login_warning(warning: Option<String>) {
+    if let Some(warning) = warning {
+        say!("  {}", paint(RED.bold(), format!("! {warning}")));
+    }
+}
+
+/// The login warnings of all Perforce projects, each said once.
+fn login_warnings(home: &Home, jobs: &[(JobDir, Job)]) {
+    let mut asked = Vec::new();
+    let mut said = Vec::new();
+    for (_, job) in jobs {
+        if job.perforce == Delivery::Off || asked.contains(&&job.workdir) {
+            continue;
+        }
+        asked.push(&job.workdir);
+        if let Some(warning) = perforce_login(home, job).and_then(|login| login.warning())
+            && !said.contains(&warning)
+        {
+            said.push(warning.clone());
+            login_warning(Some(warning));
+        }
+    }
+}
+
 pub fn list(home: &Home) -> Result<()> {
     let jobs = home.list_jobs()?;
     if jobs.is_empty() {
@@ -603,6 +642,7 @@ pub fn list(home: &Home) -> Result<()> {
             )
         );
     }
+    login_warnings(home, &jobs);
     limit_lines(home)
 }
 
